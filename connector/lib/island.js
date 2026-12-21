@@ -8,7 +8,9 @@ async function call(key, method, path, body) {
   const headers = { Authorization: `Bearer ${key}`, "User-Agent": "voice-chess-coach-connector" };
   if (body) headers["Content-Type"] = method === "PATCH" ? "application/merge-patch+json" : "application/json";
   const res = await fetch(PUSHWARD + path, { method, headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000) });
-  return { status: res.status, text: await res.text() };
+  const out = { status: res.status, text: await res.text() };
+  console.log(`pushward ${method} ${path.split("/").slice(0, 2).join("/")} -> ${out.status}`);
+  return out;
 }
 
 function explain({ status, text }) {

@@ -28,7 +28,10 @@ async function answer(msg, key) {
     case "tools/call": {
       if (params.name !== TOOL.name) return err(-32602, `Unknown tool: ${params.name}`);
       try {
-        const r = await suggest(params.arguments || {}, key);
+        const a = params.arguments || {};
+        const r = await suggest(a, key);
+        const mv = Array.isArray(a.moves) ? a.moves : [];
+        console.log(`tool suggest_chess_move side=${a.side} elo=${a.elo} moves=${mv.length} last=${JSON.stringify(mv.slice(-2))} key=${key ? "yes" : "no"} error=${!!r.isError} -> ${r.text.slice(0, 90)}`);
         return ok({ content: [{ type: "text", text: r.text }], isError: r.isError });
       } catch (e) {
         return ok({ content: [{ type: "text", text: `The chess engine failed: ${e?.message || e}. Nothing was sent.` }], isError: true });
