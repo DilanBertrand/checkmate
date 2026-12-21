@@ -90,6 +90,13 @@ check("unknown method", h.json.error.code === -32601, h.body);
 const getRes = { status(s) { this.s = s; return this; }, setHeader() {}, json() { return this; } };
 await handler({ method: "GET", query: {} }, getRes);
 check("GET refused", getRes.s === 405);
+const savedFetch = globalThis.fetch;
+let fetched = false;
+globalThis.fetch = async () => { fetched = true; throw new Error("the self-check must not fetch"); };
+const checkRes = { status(s) { this.s = s; return this; }, setHeader() {}, json(v) { this.v = v; return this; } };
+await handler({ method: "GET", query: { check: "" } }, checkRes);
+globalThis.fetch = savedFetch;
+check("GET ?check runs the tool without PushWard", checkRes.s === 200 && checkRes.v.ok && /^Play /.test(checkRes.v.wouldShow.state) && !fetched, JSON.stringify(checkRes.v));
 
 console.log(fails ? `${fails} FAILED` : "ALL OK");
 process.exit(fails ? 1 : 0);
