@@ -200,7 +200,10 @@ function parseCommand(ws) {
   let m;
   if (/^(new game|newgame|restart|start over|reset)$/.test(s)) return ["new"];
   if ((m = s.match(/^(?:color|colour|collar|play|play as|side) (white|black)$/))) return ["color", m[1]];
-  if ((m = s.match(/^(?:elo|hello|ello|e l o|level) ?(.*)$/))) return ["elo", toNumber(m[1].split(" ").filter(Boolean))];
+  const t = s.replace(/^(?:please )?(?:set|change|make|put|switch)(?: the| your| its| stockfish(?:s)?| opponent(?:s)?)* /, "");
+  const ELO = "(?:elo|hello|ello|e l o|eloh|ilo|level|rating|strength)(?: rating| level)?";
+  if ((m = t.match(new RegExp(`^${ELO} ?(.*)$`)) || t.match(new RegExp(`^(.+?) ?${ELO}$`))))
+    return ["elo", toNumber(m[1].split(" ").filter(w => w && !/^(to|of|at|is|be|the|please)$/.test(w)))];
   if ((m = s.match(/^(?:time|thinking time) ?(.*)$/))) {
     return ["time", toNumber(m[1].split(" ").filter(w => !/^(seconds?|secs?|s)$/.test(w)))];
   }
@@ -220,7 +223,7 @@ function parseCommand(ws) {
 // stockfish@19.0.1 file before running them. Stockfish's own loader for those bytes,
 // stockfish-19-lite-single.js (from the npm package stockfish@19.0.1, unchanged), is kept
 // beside this file. Fallbacks: Stockfish's JavaScript build, then a small built-in engine.
-const PAGE_VERSION = "2026-12-21.3";
+const PAGE_VERSION = "2026-12-21.4";
 const LITE = {
   urls: ["https://cdn.jsdelivr.net/npm/stockfish-19-lite-wasm@19.0.1/stockfish-19-lite-single.wasm.js",
          "https://unpkg.com/stockfish-19-lite-wasm@19.0.1/stockfish-19-lite-single.wasm.js"],
@@ -262,7 +265,9 @@ addEventListener("error", e => note(`page error: ${e.message}`));
 addEventListener("unhandledrejection", e => note(`page error: ${e.reason?.message || e.reason}`));
 
 function onEngineLine(line) {
-  if (pending && line.startsWith(pending.kind)) { const p = pending; pending = null; p.resolve(line); }
+  if (!pending) return;
+  if (pending.collect && line.startsWith("info ")) pending.collect(line);
+  if (line.startsWith(pending.kind)) { const p = pending; pending = null; p.resolve(line); }
 }
 function withTimeout(promise, ms, what) {
   let timer;
@@ -406,8 +411,7 @@ async function bootAny() {
       $("engineNote").textContent = engine.builtIn
         ? "Stockfish couldn't start, so you're playing this page's small built-in engine: much weaker than Stockfish, and its Elo is only a rough guide. Reload to try Stockfish again."
         : `${engine.name} runs on this phone. Your moves never leave it; only the engine itself is downloaded when the page opens.`;
-      send("setoption name UCI_LimitStrength value true");   // before any search is queued
-      send(`setoption name UCI_Elo value ${clampElo(state.elo)}`);
+      eloCommands(clampElo(state.elo)).forEach(send);   // before any search is queued
       return;
     } catch (e) {
       engine.problems.push(`${what}: ${e?.message || e}`);
@@ -434,19 +438,41 @@ function queue(job) {
   return run;
 }
 function send(cmd) { engine.post(cmd); }
-function ask(kind, cmds) {
-  return new Promise(resolve => { pending = { kind, resolve }; cmds.forEach(send); });
+function ask(kind, cmds, collect = null) {
+  return new Promise(resolve => { pending = { kind, resolve, collect }; cmds.forEach(send); });
+}
+
+// Strength. From Stockfish's own lowest level (UCI_Elo 1320) up, Stockfish limits itself.
+// Below it, the page weakens Stockfish further: a shallow search that reports its best ten
+// moves, then a random pick among those close enough to the best one. The lower the Elo,
+// the bigger the mistakes allowed. Those levels are a rough guide, not a measured rating.
+const ELO_FLOOR = 400;
+const weakMode = () => !engine.builtIn && state.elo < engine.min;
+function eloCommands(elo) {
+  if (engine.builtIn || elo >= engine.min)
+    return ["setoption name MultiPV value 1", "setoption name UCI_LimitStrength value true", `setoption name UCI_Elo value ${elo}`];
+  return ["setoption name UCI_LimitStrength value false", "setoption name MultiPV value 10"];
+}
+function weakSearch(elo) {   // [depth, centipawns of slack]
+  return [Math.max(1, Math.min(7, 1 + Math.floor((elo - ELO_FLOOR) / 150))), 60 + (engine.min - elo) * 0.6];
+}
+function pickWeak(lines, elo) {
+  const ranked = [...lines.values()].sort((a, b) => b.score - a.score);
+  if (!ranked.length) return null;
+  const near = ranked.filter(x => x.score >= ranked[0].score - weakSearch(elo)[1]);
+  const pick = near[Math.floor(Math.random() * near.length)];
+  engine.lastPick = { from: ranked.length, near: near.length, best: ranked[0].move, pick: pick.move };
+  return pick.move;
 }
 function applyElo() {
   queue(() => {
-    send("setoption name UCI_LimitStrength value true");
-    send(`setoption name UCI_Elo value ${clampElo(state.elo)}`);
+    eloCommands(clampElo(state.elo)).forEach(send);
     return ask("readyok", ["isready"]);
   });
 }
 // Who the opponent is, in what the page says.
 const them = () => engine.builtIn ? "The built-in engine" : "Stockfish";
-const clampElo = e => Math.max(engine.min, Math.min(engine.max, Math.round(e)));
+const clampElo = e => Math.max(ELO_FLOOR, Math.min(engine.max, Math.round(e)));
 
 // ------------------------------------------------------------------ game
 let state = { color: "w", elo: 1500, think: 1, speak: false, moves: [] };
@@ -502,9 +528,15 @@ async function engineTurn() {
   thinking = true; render();
   let line;
   try {
+    const ms = Math.round(state.think * 1000), weak = weakMode(), top = new Map();
+    const collect = l => {   // the latest score of each of the best moves
+      const m = l.match(/ multipv (\d+) score (cp|mate) (-?\d+)(.*?) pv (\S+)/);
+      if (m && !/bound/.test(m[4])) top.set(+m[1], { move: m[5], score: m[2] === "cp" ? +m[3] : (+m[3] > 0 ? 1e5 : -1e5) - +m[3] });
+    };
     line = await queue(() => ask("bestmove", [
       "position startpos" + (state.moves.length ? " moves " + state.moves.join(" ") : ""),
-      `go movetime ${Math.round(state.think * 1000)}`]));
+      weak ? `go depth ${weakSearch(state.elo)[0]} movetime ${ms}` : `go movetime ${ms}`], weak ? collect : null));
+    if (weak) line = `bestmove ${pickWeak(top, state.elo) ?? line.split(/\s+/)[1]}`;
   } catch { thinking = false; render(); return; }
   if (token !== searchToken) return;   // taken back or restarted meanwhile
   thinking = false;
@@ -587,7 +619,8 @@ function run([name, value]) {
 function setElo(value) {
   const elo = clampElo(value);
   state.elo = elo; save(); applyElo(); render();
-  message(elo === Math.round(value) ? `Elo ${elo}.` : `Elo ${elo} (${them()} allows ${engine.min} to ${engine.max}).`);
+  const rough = !engine.builtIn && elo < engine.min ? ` Below ${engine.min}, Stockfish's own lowest level, it's an approximate level.` : "";
+  message((elo === Math.round(value) ? `Elo ${elo}.` : `Elo ${elo} (you can choose ${ELO_FLOOR} to ${engine.max}).`) + rough);
 }
 function setThink(value) {
   state.think = Math.round(Math.max(0.1, Math.min(60, value)) * 10) / 10;
@@ -650,7 +683,7 @@ function render(fresh = false) {
   $("sBlack").setAttribute("aria-pressed", String(state.color === "b"));
   if (document.activeElement !== $("elo")) $("elo").value = state.elo;
   $("eloRange").value = state.elo;
-  $("elo").min = $("eloRange").min = engine.min; $("elo").max = $("eloRange").max = engine.max;
+  $("eloRange").min = ELO_FLOOR; $("eloRange").max = engine.max;
   const t = String(state.think), sel = $("think");
   if (![...sel.options].some(o => o.value === t)) sel.add(new Option(`${t} s`, t));
   sel.value = t;
@@ -718,7 +751,17 @@ function start(data) {
   $("bNew").addEventListener("click", () => run(["new"]));
   $("sWhite").addEventListener("click", () => state.color !== "w" && run(["color", "white"]));
   $("sBlack").addEventListener("click", () => state.color !== "b" && run(["color", "black"]));
-  $("elo").addEventListener("change", e => { const v = Number(e.target.value); if (v >= 100) setElo(v); else render(); });
+  // The iPhone number pad has no Return key: a typed Elo applies after a short pause, on
+  // leaving the box, or with the − and + buttons.
+  let eloTimer;
+  const typedElo = () => Number($("elo").value.replace(/\D/g, ""));
+  const applyTyped = () => { clearTimeout(eloTimer); const v = typedElo(); if (v >= 100 && v !== state.elo) setElo(v); else if (document.activeElement !== $("elo")) render(); };
+  $("elo").addEventListener("input", () => { clearTimeout(eloTimer); if (typedElo() >= ELO_FLOOR) eloTimer = setTimeout(applyTyped, 1200); });
+  $("elo").addEventListener("change", applyTyped);
+  $("elo").addEventListener("blur", applyTyped);
+  $("elo").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); applyTyped(); $("elo").blur(); } });
+  $("eloDown").addEventListener("click", () => setElo(Math.ceil(state.elo / 100) * 100 - 100));
+  $("eloUp").addEventListener("click", () => setElo(Math.floor(state.elo / 100) * 100 + 100));
   $("eloRange").addEventListener("input", e => { $("elo").value = e.target.value; });
   $("eloRange").addEventListener("change", e => setElo(Number(e.target.value)));
   $("think").addEventListener("change", e => setThink(Number(e.target.value)));

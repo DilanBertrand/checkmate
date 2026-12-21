@@ -51,8 +51,10 @@ summary{font-weight:600;cursor:pointer;min-height:44px;display:flex;align-items:
 .row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0}
 .row label{min-width:7em;color:var(--muted)}
 .seg button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
-input[type=number],select{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border:2px solid var(--line);border-radius:12px;background:var(--field);color:var(--ink);width:7em}
+#elo,select{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border:2px solid var(--line);border-radius:12px;background:var(--field);color:var(--ink);width:7em}
 input[type=range]{flex:1 1 160px;accent-color:var(--accent)}
+#elo{width:4.5em;text-align:center}
+button.step{min-width:44px;padding:0;font-size:22px;line-height:1}
 input[type=checkbox]{width:24px;height:24px;accent-color:var(--accent)}
 dl{margin:6px 0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:6px 12px;font-size:15px}
 dt{font-weight:600}dd{margin:0;color:var(--muted)}
@@ -97,9 +99,11 @@ a{color:inherit}
       <button id="sWhite" type="button" aria-pressed="true">White</button>
       <button id="sBlack" type="button" aria-pressed="false">Black</button>
     </div>
-    <div class="row"><label for="elo">Stockfish Elo</label>
-      <input id="elo" type="number" min="1320" max="3190" step="50" inputmode="numeric">
-      <input id="eloRange" type="range" min="1320" max="3190" step="10" aria-label="Elo slider">
+    <div class="row"><label for="elo">Opponent's Elo</label>
+      <button id="eloDown" class="step" type="button" aria-label="Lower the Elo by 100">−</button>
+      <input id="elo" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" enterkeyhint="done">
+      <button id="eloUp" class="step" type="button" aria-label="Raise the Elo by 100">+</button>
+      <input id="eloRange" type="range" min="400" max="3190" step="10" aria-label="Elo slider">
     </div>
     <div class="row"><label for="think">Thinking time</label>
       <select id="think">
@@ -123,7 +127,7 @@ a{color:inherit}
       <dt>Nf3 · exd5 · O-O · g1f3</dt><dd>typed notation works too</dd>
       <dt>new game</dt><dd>starts over</dd>
       <dt>color white · color black</dt><dd>new game on that side</dd>
-      <dt>elo 1500</dt><dd>Stockfish's strength (1320 to 3190)</dd>
+      <dt>elo 1500</dt><dd>your opponent's strength, 400 to 3190; "set elo to 1200" works too. Below 1320 (Stockfish's own lowest level) the level is approximate.</dd>
       <dt>time 2</dt><dd>seconds Stockfish thinks per move</dd>
       <dt>undo · repeat · board</dt><dd>take back, show the reply again, show the board</dd>
     </dl>

@@ -16,6 +16,14 @@ only if it matches exactly one legal move. The same commands work (`new game`,
 choices plus "Speak replies" (off by default). It's kept as a private Claude artifact
 named "Voice chess coach"; open it from the Claude app.
 
+Choosing the opponent's Elo on the phone: in Settings, "Opponent's Elo" has − and +
+buttons (100 at a time), a slider, and a box you can type in; a typed number applies after
+a short pause, so you don't need a Return key. You can also say or type "elo 1200",
+"set elo to 1200" or "level 800". The range is 400 to 3190 (400 to 2000 if the built-in
+engine is playing). Stockfish's own lowest level is 1320, so below that the page asks
+Stockfish for its ten best moves at a shallow depth and picks at random among those close
+to the best; that level is approximate.
+
 Where the engine comes from: the artifact may load scripts from jsDelivr but may not
 download a `.wasm` file. So the page loads Stockfish 19 lite's WebAssembly base64-encoded
 in a script, from the small npm package `stockfish-19-lite-wasm`. The browser checks that
