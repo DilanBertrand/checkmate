@@ -1,0 +1,13 @@
+{
+  "name": "chess-coach-connector",
+  "private": true,
+  "type": "module",
+  "description": "A Claude connector: Stockfish suggests your move and PushWard shows it on the iPhone's Dynamic Island.",
+  "license": "GPL-3.0-only",
+  "engines": { "node": "22.x" },
+  "dependencies": {
+    "chess.js": "1.4.0",
+    "stockfish-19-lite-wasm": "19.0.1"
+  },
+  "scripts": { "test": "node test/local.mjs" }
+}

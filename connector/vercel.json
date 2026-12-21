@@ -1,0 +1,12 @@
+{
+  "rewrites": [
+    { "source": "/mcp/:key", "destination": "/api/mcp?key=:key" },
+    { "source": "/mcp", "destination": "/api/mcp" }
+  ],
+  "functions": {
+    "api/mcp.js": {
+      "maxDuration": 30,
+      "includeFiles": "{stockfish-19-lite-single.js,node_modules/stockfish-19-lite-wasm/**}"
+    }
+  }
+}
