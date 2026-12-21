@@ -44,6 +44,37 @@ starts, a small built-in engine (`builtin.js`) plays instead and the page says s
 far weaker than Stockfish. Each start-up is logged in the artifact's own storage
 (collection `startups`) so a failure on the phone can be looked into later.
 
+## In Claude's voice mode, with the move on your Dynamic Island
+
+For a game against a **computer** in another app (not a site with real opponents: engine help there is
+cheating, and this isn't built for it). You talk to Claude's voice mode while the chess app is in front;
+Claude passes the game to a small connector, Stockfish picks your move at the Elo you chose, and it pops up
+on the Dynamic Island through PushWard instead of being spoken. The code is in `connector/`.
+
+**One-time setup**
+
+1. Install PushWard from the App Store (it needs iOS 26 or later) and copy your integration key, which starts
+   with `hlk_`.
+2. In Claude, open Settings, then Connectors, and add a custom connector. Give it this address, with your key
+   on the end:
+
+   `https://chess-coach-island.vercel.app/mcp/hlk_YOUR_KEY`
+
+   The key is part of the address, so keep the address to yourself. Claude's free plan allows one connector.
+
+**Each game**
+
+1. Start voice mode and say, for example, "I'm white, Elo 1500, I'm playing a computer."
+2. Switch to the chess app. As the game goes, tell Claude what your opponent played ("knight f3", "e5").
+3. The suggestion shows up on the Dynamic Island; play it, then say the opponent's reply. If you didn't play the
+   suggestion, say what you played instead. Claude resends the whole game each time, and every move is
+   checked for legality before anything is suggested.
+
+Notes: PushWard's free plan allows 250 updates a month, one per suggestion. If a move can't be shown on the
+island, Claude says it instead. `https://chess-coach-island.vercel.app/mcp?check` runs the engine on a sample
+game and sends nothing, to show the connector is up. Whether voice mode keeps calling connectors with another
+app in front isn't something Claude's help pages promise, so try one move before relying on it.
+
 ## Install
 
 You need Python 3.9 or newer and Stockfish. Then:
