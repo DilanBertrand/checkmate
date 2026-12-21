@@ -16,10 +16,19 @@ only if it matches exactly one legal move. The same commands work (`new game`,
 choices plus "Speak replies" (off by default). It's kept as a private Claude artifact
 named "Voice chess coach"; open it from the Claude app.
 
-The page downloads Stockfish 19's JavaScript build and chess.js from jsDelivr when it
-opens. On an iPhone or iPad the engine runs in the page itself, so the screen pauses for
-the thinking time while it picks a move; elsewhere it runs in a background thread
-(`engine.js`). If it can't start, the page says why under "Your move".
+Where the engine comes from: the artifact may load scripts from jsDelivr but may not
+download a `.wasm` file. So the page loads Stockfish 19 lite's WebAssembly base64-encoded
+in a script, from the small npm package `stockfish-19-lite-wasm`. The browser checks that
+script against a pinned hash, and the page checks the decoded bytes against the SHA-256 of
+the official `stockfish@19.0.1` file before running them. The official loader for those
+bytes, `stockfish-19-lite-single.js` (unchanged, GPL-3.0), is kept in `phone/`. (The
+`stockfish` npm package itself is over 200 MB, more than jsDelivr serves, which is why
+earlier versions of the page couldn't start the engine.) On an iPhone or iPad the engine
+runs in the page itself; elsewhere it runs in a background thread (`engine.js`). If both
+fail, the page tries Stockfish's JavaScript build from jsDelivr and then unpkg. If nothing
+starts, a small built-in engine (`builtin.js`) plays instead and the page says so; it's
+far weaker than Stockfish. Each start-up is logged in the artifact's own storage
+(collection `startups`) so a failure on the phone can be looked into later.
 
 ## Install
 

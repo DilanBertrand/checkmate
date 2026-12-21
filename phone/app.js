@@ -1,7 +1,7 @@
 // Voice chess coach for the phone: say (with the keyboard's microphone) or type a move,
 // Stockfish answers. A move is played only when what was entered matches exactly one
-// legal move; otherwise the page asks again. Stockfish runs here, in a Web Worker,
-// loaded from the jsDelivr CDN (npm package "stockfish" 19.0.2).
+// legal move; otherwise the page asks again. Stockfish runs here, on the phone: see the
+// "Stockfish" section below for where it comes from.
 let Chess;
 try {
   ({ Chess } = await import("https://cdn.jsdelivr.net/npm/chess.js@1.4.0/dist/esm/chess.js"));
@@ -213,14 +213,61 @@ function parseCommand(ws) {
 }
 
 // ------------------------------------------------------------------ Stockfish
-const SF = "https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/";
-const engine = { post: null, min: 1320, max: 3190, name: "", problems: [] };
+// Stockfish 19 lite (WebAssembly). This page may load scripts from jsDelivr but may not
+// download a .wasm file, so the engine's bytes come base64-encoded in a script, npm package
+// "stockfish-19-lite-wasm" 19.0.1. The browser checks that script against a pinned hash
+// (integrity), and the page checks the decoded bytes against the SHA-256 of the official
+// stockfish@19.0.1 file before running them. Stockfish's own loader for those bytes,
+// stockfish-19-lite-single.js (from the npm package stockfish@19.0.1, unchanged), is kept
+// beside this file. Fallbacks: Stockfish's JavaScript build, then a small built-in engine.
+const PAGE_VERSION = "2026-12-21.3";
+const LITE = {
+  urls: ["https://cdn.jsdelivr.net/npm/stockfish-19-lite-wasm@19.0.1/stockfish-19-lite-single.wasm.js",
+         "https://unpkg.com/stockfish-19-lite-wasm@19.0.1/stockfish-19-lite-single.wasm.js"],
+  integrity: "sha384-v35EQDb3HTFE2RH+aQpRV/YUaiS8Am6vJvVurFVrcQ6SwdKobaaTLVhHyAtpuHK7",
+  sha256: "ee4f115bdb2d32cadf96cada104a05b5ec257d7ad6f57582190b49bc71f096de",
+};
+const ASM = ["https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-asm.js",
+             "https://unpkg.com/stockfish@19.0.2/bin/stockfish-19-asm.js"];
+const here = file => new URL(file, import.meta.url).href;
+
+const engine = { post: null, min: 1320, max: 3190, name: "", problems: [], builtIn: false };
 let pending = null, chain = Promise.resolve(), engineReady;
 let lineHandler = () => {};
 const feed = line => lineHandler(String(line));
 
+// What happened while starting: shown if nothing starts, and saved to this artifact's own
+// storage (when the page has it) so a failure on a phone can be looked into afterwards.
+const t0 = performance.now();
+const trace = [];
+const loadId = new Date().toISOString().replace(/[:.]/g, "-") + "-" + Math.random().toString(36).slice(2, 6);
+let store = null, writing = false, writeAgain = false;
+function note(text) {
+  trace.push(`${((performance.now() - t0) / 1000).toFixed(1)}s ${text}`);
+  saveTrace();
+}
+async function saveTrace() {
+  if (!store) return;
+  if (writing) { writeAgain = true; return; }
+  writing = true;
+  try {
+    await store.doc(`startups/${loadId}`).set({ at: new Date().toISOString(), page: PAGE_VERSION,
+      agent: navigator.userAgent, engine: engine.name || null, steps: trace.slice(-80) });
+  } catch {}
+  writing = false;
+  if (writeAgain) { writeAgain = false; saveTrace(); }
+}
+self.claude?.use?.("db").then(d => { store = d; saveTrace(); }).catch(() => {});
+addEventListener("error", e => note(`page error: ${e.message}`));
+addEventListener("unhandledrejection", e => note(`page error: ${e.reason?.message || e.reason}`));
+
 function onEngineLine(line) {
   if (pending && line.startsWith(pending.kind)) { const p = pending; pending = null; p.resolve(line); }
+}
+function withTimeout(promise, ms, what) {
+  let timer;
+  return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(what)), ms); })])
+    .finally(() => clearTimeout(timer));
 }
 
 // Send "uci" and wait for "uciok", noting the Elo range the engine allows.
@@ -237,38 +284,70 @@ function handshake(post, wait) {
   });
 }
 
-// In a background thread, from engine.js (a file of this page).
-async function inWorker(wait) {
-  const w = new Worker(new URL("engine.js", import.meta.url));
+function loadScript(src, { integrity, wait = 45000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    if (integrity) { el.integrity = integrity; el.crossOrigin = "anonymous"; }
+    const timer = setTimeout(() => { el.remove(); reject(new Error("the download took too long")); }, wait);
+    el.onload = () => { clearTimeout(timer); resolve(el); };
+    el.onerror = () => { clearTimeout(timer); el.remove(); reject(new Error("couldn't download it")); };
+    el.src = src;
+    document.head.appendChild(el);
+  });
+}
+
+// The engine's bytes, downloaded once and checked.
+let liteBytesOnce = null;
+function liteBytes() {
+  return liteBytesOnce ??= (async () => {
+    const failed = [];
+    for (const url of LITE.urls) {
+      const host = new URL(url).host;
+      try {
+        note(`downloading the engine from ${host}`);
+        await loadScript(url, { integrity: LITE.integrity, wait: 60000 });
+        const data = self.STOCKFISH_19_LITE_SINGLE_WASM;
+        delete self.STOCKFISH_19_LITE_SINGLE_WASM;
+        if (typeof data?.base64 !== "string") throw new Error("the download held no engine");
+        const text = atob(data.base64);
+        const bytes = new Uint8Array(text.length);
+        for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+        if (crypto.subtle) {
+          const hash = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))]
+            .map(b => b.toString(16).padStart(2, "0")).join("");
+          if (hash !== LITE.sha256) throw new Error("the download didn't match the official engine");
+        }
+        note(`engine downloaded from ${host} (${(bytes.length / 1e6).toFixed(1)} MB) and checked`);
+        return bytes;
+      } catch (e) {
+        failed.push(`${host}: ${e.message}`);
+        note(`${host}: ${e.message}`);
+      }
+    }
+    throw new Error(failed.join("; "));
+  })();
+}
+
+// In a background thread (engine.js, beside this file).
+async function liteInWorker() {
+  const bytes = await liteBytes();
+  const wasm = URL.createObjectURL(new Blob([bytes], { type: "application/wasm" }));
+  const w = new Worker(here("engine.js") + "#" + encodeURIComponent(wasm));
   w.onmessage = e => feed(e.data);
   const crashed = new Promise((_, reject) => { w.onerror = e => reject(new Error(e.message || "the background thread stopped")); });
   try {
-    await Promise.race([handshake(c => w.postMessage(c), wait), crashed]);
+    await Promise.race([handshake(c => w.postMessage(c), 20000), crashed]);
   } catch (e) { w.terminate(); throw e; }
   w.onerror = null;
   engine.post = c => w.postMessage(c);
 }
 
-// In the page itself, with no background thread. Commands go in the way the engine's own
-// worker code sends them: a search or an option change waits until a search has ended.
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    const el = document.createElement("script");
-    el.src = src;
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error("couldn't download the engine"));
-    document.head.appendChild(el);
-  });
-}
-async function inPage(wait) {
-  const el = await loadScript(SF + "stockfish-19-asm.js");
+// In the page itself. Commands go in the way the engine's own worker code sends them:
+// a search or an option change waits until a search has ended.
+async function startFactory(el, extra, wait) {
   if (typeof el._exports !== "function") throw new Error("the engine script gave no engine");
-  const M = { listener: feed };
-  await el._exports(M);
-  for (let i = 0; M._isReady && !M._isReady(); i++) {
-    if (i > 3000) throw new Error("the engine never got ready");
-    await new Promise(r => setTimeout(r, 10));
-  }
+  const M = { listener: feed, ...extra };
+  await withTimeout(el._exports(M), wait, "the engine didn't start in time");
   const waiting = [];
   const exec = cmd => M.ccall("command", null, ["string"], [cmd], { async: /^go\b/.test(cmd) });
   const drain = () => { while (waiting.length && !(M._isSearching && M._isSearching())) exec(waiting.shift()); };
@@ -282,29 +361,57 @@ async function inPage(wait) {
   await handshake(post, wait);
   engine.post = post;
 }
+async function liteInPage() {
+  const bytes = await liteBytes();
+  const el = await loadScript(here("stockfish-19-lite-single.js"), { wait: 30000 });
+  await startFactory(el, { wasmBinary: bytes }, 20000);
+}
+async function asmInPage(url) {
+  const el = await loadScript(url, { wait: 30000 });
+  await startFactory(el, {}, 60000);
+}
 
-// iPhones and iPads go straight to the in-page engine: background threads failed there.
+// Last resort: this page's own small engine (builtin.js).
+async function builtIn() {
+  const { builtInEngine } = await import(here("builtin.js"));
+  const post = builtInEngine(Chess, feed);
+  await handshake(post, 5000);
+  engine.post = post;
+  engine.builtIn = true;
+}
+
+// iPhones and iPads start with the in-page engine; elsewhere a background thread comes first.
 const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
 const forced = new URLSearchParams(location.search).get("engine");
-const WAYS = [
-  ["background", () => inWorker(45000)],
-  ["in page", () => inPage(90000)],
+const lite = [["Stockfish 19", "lite, background thread", liteInWorker], ["Stockfish 19", "lite, in page", liteInPage]];
+if (forced === "page" || (apple && forced !== "worker")) lite.reverse();
+const WAYS = [   // [name shown, what the try was, how]
+  ...lite,
+  ["Stockfish 19 (JavaScript build)", "JavaScript build, jsDelivr", () => asmInPage(ASM[0])],
+  ["Stockfish 19 (JavaScript build)", "JavaScript build, unpkg", () => asmInPage(ASM[1])],
+  ["Built-in engine", "built-in", builtIn],
 ];
-if (forced === "page" || (apple && forced !== "worker")) WAYS.reverse();
 
 async function bootAny() {
-  for (const [i, [name, way]] of WAYS.entries()) {
-    loading = `Starting Stockfish${i ? ` (try ${i + 1} of ${WAYS.length})` : ""}…`;
+  note(`page ${PAGE_VERSION} starting on ${navigator.userAgent}`);
+  for (const [i, [name, what, way]] of WAYS.entries()) {
+    loading = i ? `Starting the chess engine (try ${i + 1} of ${WAYS.length})…` : "Starting Stockfish…";
     render();
+    const t = performance.now();
+    note(`try ${i + 1}: ${what}`);
     try {
       await way();
-      engine.name = `Stockfish 19 (${name})`;
-      $("engineNote").textContent = `${engine.name} runs on this phone. Your moves never leave it; only the engine itself is downloaded when the page opens.`;
+      engine.name = name;
+      note(`try ${i + 1} worked in ${((performance.now() - t) / 1000).toFixed(1)} s`);
+      $("engineNote").textContent = engine.builtIn
+        ? "Stockfish couldn't start, so you're playing this page's small built-in engine: much weaker than Stockfish, and its Elo is only a rough guide. Reload to try Stockfish again."
+        : `${engine.name} runs on this phone. Your moves never leave it; only the engine itself is downloaded when the page opens.`;
       send("setoption name UCI_LimitStrength value true");   // before any search is queued
       send(`setoption name UCI_Elo value ${clampElo(state.elo)}`);
       return;
     } catch (e) {
-      engine.problems.push(`${name}: ${e?.message || e}`);
+      engine.problems.push(`${what}: ${e?.message || e}`);
+      note(`try ${i + 1} failed: ${e?.message || e}`);
     }
   }
   throw new Error("no engine");
@@ -314,7 +421,7 @@ function startEngine() {
   engineReady = bootAny()
     .then(() => render())
     .catch(() => {
-      status("Stockfish couldn't start on this phone. Reload to try again.", true);
+      status("The chess engine couldn't start on this phone. Reload to try again.", true);
       $("words").textContent = "Details: " + engine.problems.join(" · ");
       throw new Error("no engine");
     });
@@ -337,6 +444,8 @@ function applyElo() {
     return ask("readyok", ["isready"]);
   });
 }
+// Who the opponent is, in what the page says.
+const them = () => engine.builtIn ? "The built-in engine" : "Stockfish";
 const clampElo = e => Math.max(engine.min, Math.min(engine.max, Math.round(e)));
 
 // ------------------------------------------------------------------ game
@@ -371,7 +480,7 @@ function push(m) {
   return entry;
 }
 function result() {
-  if (game.isCheckmate()) return game.turn() === state.color ? "Checkmate. Stockfish wins." : "Checkmate. You win.";
+  if (game.isCheckmate()) return game.turn() === state.color ? `Checkmate. ${them()} wins.` : "Checkmate. You win.";
   if (game.isStalemate()) return "Draw by stalemate.";
   if (game.isInsufficientMaterial()) return "Draw: insufficient material.";
   if (game.isThreefoldRepetition()) return "Draw by repetition.";
@@ -401,7 +510,7 @@ async function engineTurn() {
   thinking = false;
   const best = line.split(/\s+/)[1];
   const m = game.moves({ verbose: true }).find(x => x.lan === best);
-  if (!m) { message("Stockfish didn't find a move.", true); render(); return; }
+  if (!m) { message(`${them()} didn't find a move.`, true); render(); return; }
   const entry = push(m);
   save(); render(true);
   const end = result();
@@ -478,12 +587,12 @@ function run([name, value]) {
 function setElo(value) {
   const elo = clampElo(value);
   state.elo = elo; save(); applyElo(); render();
-  message(elo === Math.round(value) ? `Elo ${elo}.` : `Elo ${elo} (Stockfish allows ${engine.min} to ${engine.max}).`);
+  message(elo === Math.round(value) ? `Elo ${elo}.` : `Elo ${elo} (${them()} allows ${engine.min} to ${engine.max}).`);
 }
 function setThink(value) {
   state.think = Math.round(Math.max(0.1, Math.min(60, value)) * 10) / 10;
   save(); render();
-  message(`Stockfish thinks ${state.think} s per move.`);
+  message(`${them()} thinks ${state.think} s per move.`);
 }
 
 // ------------------------------------------------------------------ speech out (optional)
@@ -511,7 +620,7 @@ function flash() { const r = $("reply"); r.classList.add("flash"); setTimeout(()
 
 function render(fresh = false) {
   const side = state.color === "w" ? "white" : "black";
-  if (engine.post) status(`You're ${side} · Elo ${state.elo} · ${state.think} s`);
+  if (engine.post) status(`You're ${side} · Elo ${state.elo} · ${state.think} s${engine.builtIn ? " · built-in engine (Stockfish couldn't start)" : ""}`);
   const end = result();
   const reply = [...log].reverse().find(e => e.color !== state.color);
   const mine = [...log].reverse().find(e => e.color === state.color);
@@ -519,15 +628,15 @@ function render(fresh = false) {
   card.classList.toggle("thinking", thinking);
   card.classList.toggle("check", !!(reply && reply === log.at(-1) && reply.check));
   if (thinking) {
-    $("who").textContent = engine.post ? "Stockfish is thinking…" : loading;
+    $("who").textContent = engine.post ? `${them()} is thinking…` : loading;
     $("move").textContent = reply ? reply.line : "…";
     $("words").textContent = reply ? reply.words : "";
   } else if (end) {
     $("who").textContent = "Game over";
-    $("move").textContent = end.includes("You win") ? "You win" : end.includes("Stockfish wins") ? "Stockfish wins" : "Draw";
+    $("move").textContent = end.includes("You win") ? "You win" : end.includes(`${them()} wins`) ? `${them()} wins` : "Draw";
     $("words").textContent = log.length ? `${end} Last move ${log.at(-1).line}.` : end;
   } else if (reply) {
-    $("who").textContent = "Stockfish";
+    $("who").textContent = them();
     $("move").textContent = reply.line;
     $("words").textContent = reply.words.charAt(0).toUpperCase() + reply.words.slice(1);
   } else {
@@ -624,5 +733,5 @@ if (hot?.ready) hot.ready(start); else start(hot?.data ?? {});
 // for tests
 self.__coach = { readMove: t => readMove(t), parseCommand: t => parseCommand(words(t)), toNumber: t => toNumber(words(t)),
   get game() { return game; }, get state() { return state; }, get log() { return log; }, get thinking() { return thinking; },
-  handle, engine };
+  handle, engine, trace };
 }

@@ -1,7 +1,10 @@
-// Runs Stockfish (the JavaScript build, from jsDelivr) in a background thread for app.js.
+// Runs Stockfish 19 lite in a background thread for app.js. The page downloads and checks
+// the engine's bytes itself and passes them as a blob: address after the "#"; Stockfish's
+// own loader (stockfish-19-lite-single.js, beside this file) reads the address from there.
 self.addEventListener("unhandledrejection", e => postMessage("startup error: " + (e.reason?.message || e.reason)));
+self.addEventListener("error", e => postMessage("startup error: " + (e.message || "the engine stopped")));
 try {
-  importScripts("https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/stockfish-19-asm.js");
+  importScripts("stockfish-19-lite-single.js");
 } catch (e) {
-  postMessage("startup error: couldn't download the engine");
+  postMessage("startup error: couldn't load the engine's loader");
 }
