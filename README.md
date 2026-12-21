@@ -5,6 +5,17 @@ second, then says and prints its reply (`1... Nf6`). Everything runs on your com
 nothing is sent anywhere, unless you choose to have the replies
 [shown on your iPhone's Dynamic Island](#replies-on-your-dynamic-island) instead of spoken.
 
+## On your iPhone, without a computer
+
+`phone/` holds a version that runs in a web page on the phone itself, with Stockfish
+running inside the page. iPhone web pages can't use the microphone directly, so you speak
+through the keyboard: tap the box, tap the microphone on the iPhone keyboard, say the move
+("knight f3"), then tap **Go**. You see what was heard before it's played, and it's played
+only if it matches exactly one legal move. The same commands work (`new game`,
+`color black`, `elo 1500`, `time 2`, `undo`, `repeat`, `board`), and Settings has the same
+choices plus "Speak replies" (off by default). It's kept as a private Claude artifact
+named "Voice chess coach"; open it from the Claude app.
+
 ## Install
 
 You need Python 3.9 or newer and Stockfish. Then:

@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice chess coach</title>
+<meta name="claude:search" content="A phone chess trainer: you say or type a move such as “knight f3” and Stockfish, running inside the page, answers with its own move in large type. The board appears only when asked; settings choose your side, the engine's Elo strength and its thinking time. Like a voice-controlled chess engine sparring partner.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+  --bg:light-dark(#efe2c8,#17100b);--ink:light-dark(#22150c,#f1e4cc);--muted:light-dark(#6e5643,#b9a385);
+  --line:light-dark(#d3bf9c,#3b2a1c);--field:light-dark(#fffaf0,#22170f);
+  --card:#2c1c11;--cardink:#f6ead3;--accent:#e4572e;--lightsq:#ecd3a8;--darksq:#a8744a}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,sans-serif;overflow-x:clip}
+main{max-width:560px;margin:0 auto;padding:14px 16px 40px}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+h1{font-size:20px;font-weight:800;margin:0;line-height:1.1}
+#status{color:var(--muted);font-size:14px}
+#reply{background:var(--card);color:var(--cardink);border-radius:18px;padding:18px 20px 20px;min-height:178px;
+  display:flex;flex-direction:column;justify-content:center;transition:box-shadow .2s}
+#reply.flash{box-shadow:0 0 0 4px var(--accent)}
+#who{font-size:14px;opacity:.75;margin:0}
+#move{font-size:52px;font-weight:800;line-height:1.05;margin:6px 0 4px;overflow-wrap:anywhere}
+#words{font-size:18px;margin:0;opacity:.92}
+#reply.check #words{color:#ffb199}
+#reply.thinking #move{opacity:.45}
+#mine{color:var(--muted);font-size:15px;margin:10px 2px 0;min-height:1.5em}
+form{display:flex;gap:8px;margin-top:10px}
+#say{flex:1;font:inherit;font-size:18px;padding:12px 14px;border:2px solid var(--line);border-radius:14px;background:var(--field);color:var(--ink)}
+#say:focus{outline:none;border-color:var(--accent)}
+button{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:14px;border:2px solid var(--line);background:var(--field);color:var(--ink);cursor:pointer}
+button:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+#go{background:var(--accent);border-color:var(--accent);color:#fff}
+#msg{min-height:1.5em;margin:10px 2px 0;font-weight:600}
+#msg.warn{color:var(--accent)}
+#tools{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+#tools button{flex:1 1 auto}
+#board{margin-top:14px;display:grid;grid-template-columns:18px repeat(8,minmax(0,1fr));border-radius:10px;overflow:hidden;max-width:420px}
+#board[hidden]{display:none}
+#board div{aspect-ratio:1;display:grid;place-items:center;font-size:min(9vw,40px);line-height:1}
+#board .l{background:var(--lightsq)}#board .d{background:var(--darksq)}
+#board .hl{box-shadow:inset 0 0 0 3px var(--accent)}
+#board .w{color:#fff;text-shadow:0 0 2px #000,0 0 1px #000}#board .b{color:#1b120b}
+#board .c{background:var(--bg);color:var(--muted);font-size:12px;aspect-ratio:auto}
+details{margin-top:14px;border-top:2px solid var(--line);padding-top:10px}
+summary{font-weight:600;cursor:pointer;min-height:44px;display:flex;align-items:center}
+.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0}
+.row label{min-width:7em;color:var(--muted)}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+input[type=number],select{font:inherit;font-size:16px;min-height:44px;padding:0 10px;border:2px solid var(--line);border-radius:12px;background:var(--field);color:var(--ink);width:7em}
+input[type=range]{flex:1 1 160px;accent-color:var(--accent)}
+input[type=checkbox]{width:24px;height:24px;accent-color:var(--accent)}
+dl{margin:6px 0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:6px 12px;font-size:15px}
+dt{font-weight:600}dd{margin:0;color:var(--muted)}
+.small{font-size:13px;color:var(--muted)}
+a{color:inherit}
+@media (prefers-reduced-motion:reduce){#reply{transition:none}}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Voice chess coach</h1>
+    <span id="status">Loading Stockfish…</span>
+  </header>
+
+  <section id="reply" aria-live="polite">
+    <p id="who">Stockfish</p>
+    <p id="move">…</p>
+    <p id="words">Loading the engine</p>
+  </section>
+  <p id="mine"></p>
+
+  <form id="form" autocomplete="off">
+    <input id="say" type="text" enterkeyhint="go" autocapitalize="off" autocorrect="off" spellcheck="false"
+           placeholder="Tap, then the keyboard mic" aria-label="Your move or command">
+    <button id="go" type="submit">Play</button>
+  </form>
+  <p id="msg" role="status"></p>
+
+  <div id="tools">
+    <button id="bBoard" type="button">Board</button>
+    <button id="bUndo" type="button">Undo</button>
+    <button id="bRepeat" type="button">Repeat</button>
+    <button id="bNew" type="button">New game</button>
+  </div>
+
+  <div id="board" hidden aria-label="Board"></div>
+
+  <details id="settings">
+    <summary>Settings</summary>
+    <div class="row seg"><label>Your side</label>
+      <button id="sWhite" type="button" aria-pressed="true">White</button>
+      <button id="sBlack" type="button" aria-pressed="false">Black</button>
+    </div>
+    <div class="row"><label for="elo">Stockfish Elo</label>
+      <input id="elo" type="number" min="1320" max="3190" step="50" inputmode="numeric">
+      <input id="eloRange" type="range" min="1320" max="3190" step="10" aria-label="Elo slider">
+    </div>
+    <div class="row"><label for="think">Thinking time</label>
+      <select id="think">
+        <option value="0.5">0.5 s</option><option value="1">1 s</option><option value="2">2 s</option>
+        <option value="3">3 s</option><option value="5">5 s</option><option value="10">10 s</option>
+      </select>
+    </div>
+    <div class="row"><label for="speak">Speak replies</label><input id="speak" type="checkbox"></div>
+    <p class="small" id="engineNote">Stockfish runs on this phone. Your moves never leave it; only the engine itself is downloaded when the page opens.</p>
+  </details>
+
+  <details id="help">
+    <summary>How to talk to it</summary>
+    <p>Tap the box, tap the microphone on your iPhone keyboard, say the move, then tap <b>Go</b>. You see what was heard before it's played; a move is played only if it matches exactly one legal move.</p>
+    <dl>
+      <dt>knight f3 · pawn e4</dt><dd>plays the move</dd>
+      <dt>bishop takes c6</dt><dd>capture (“takes” is needed for pawns)</dd>
+      <dt>castle kingside</dt><dd>also queenside, short, long</dd>
+      <dt>knight g1 f3</dt><dd>when two pieces can go there</dd>
+      <dt>pawn e8 queen</dt><dd>promotion</dd>
+      <dt>Nf3 · exd5 · O-O · g1f3</dt><dd>typed notation works too</dd>
+      <dt>new game</dt><dd>starts over</dd>
+      <dt>color white · color black</dt><dd>new game on that side</dd>
+      <dt>elo 1500</dt><dd>Stockfish's strength (1320 to 3190)</dd>
+      <dt>time 2</dt><dd>seconds Stockfish thinks per move</dd>
+      <dt>undo · repeat · board</dt><dd>take back, show the reply again, show the board</dd>
+    </dl>
+    <p class="small">Letters that sound alike can be said as alpha, bravo, charlie, delta, echo, foxtrot, golf, hotel: “pawn echo four”.</p>
+  </details>
+
+  <p class="small">Engine: Stockfish 19 lite from <a href="https://github.com/nmrugg/stockfish.js">stockfish.js</a> (GPL-3.0), loaded from the jsDelivr CDN. Rules: <a href="https://github.com/jhlywa/chess.js">chess.js</a> (BSD-2-Clause).</p>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

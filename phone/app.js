@@ -1,0 +1,569 @@
+// Voice chess coach for the phone: say (with the keyboard's microphone) or type a move,
+// Stockfish answers. A move is played only when what was entered matches exactly one
+// legal move; otherwise the page asks again. Stockfish runs here, in a Web Worker,
+// loaded from the jsDelivr CDN (npm package "stockfish" 19.0.2).
+let Chess;
+try {
+  ({ Chess } = await import("https://cdn.jsdelivr.net/npm/chess.js@1.4.0/dist/esm/chess.js"));
+} catch (e) {
+  document.getElementById("status").textContent = "No connection";
+  document.getElementById("words").textContent = "Couldn't download the chess rules. Check your connection, then reload the page.";
+  throw e;
+}
+
+{
+const $ = id => document.getElementById(id);
+const STORE = "voice-chess-coach.v1";
+const PIECE_NAME = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" };
+const GLYPH = { k: "♚", q: "♛", r: "♜", b: "♝", n: "♞", p: "♟" };
+
+// ------------------------------------------------------------------ reading what was said
+const PIECE_WORDS = { king: "k", kings: "k", queen: "q", queens: "q", rook: "r", rooks: "r", rock: "r",
+  bishop: "b", bishops: "b", knight: "n", knights: "n", night: "n", nights: "n", nite: "n", horse: "n",
+  pawn: "p", pawns: "p", pond: "p", pon: "p" };
+const FILE_WORDS = { a: 0, alpha: 0, alfa: 0, b: 1, be: 1, bee: 1, bravo: 1, c: 2, see: 2, sea: 2, charlie: 2,
+  d: 3, dee: 3, delta: 3, e: 4, echo: 4, f: 5, ef: 5, eff: 5, foxtrot: 5, g: 6, gee: 6, golf: 6,
+  h: 7, aitch: 7, hotel: 7 };
+const RANK_WORDS = { 1: 0, one: 0, won: 0, 2: 1, two: 1, 3: 2, three: 2, tree: 2, 4: 3, four: 3, fore: 3,
+  5: 4, five: 4, 6: 5, six: 5, 7: 6, seven: 6, 8: 7, eight: 7, ate: 7 };
+const MAYBE_RANK = { to: 1, too: 1, two: 1, for: 3 };   // a rank, or filler as in "knight to f3"
+const CAPTURE = new Set(["takes", "take", "taking", "captures", "capture", "x"]);
+const CASTLE = new Set(["castle", "castles", "castling", "castled"]);
+const SIDE = { kingside: "k", short: "k", queenside: "q", long: "q" };
+const PROMOTE = new Set(["promote", "promotes", "promoted", "promoting", "promotion", "equals", "becomes"]);
+const FILLER = new Set(["on", "from", "at", "the", "square", "check", "mate", "checkmate", "move", "moves",
+  "goes", "go", "please", "and", "um", "uh", "er", "then", "my", "piece", "plus", "with"]);
+
+function words(text) {
+  return text.toLowerCase()
+    .replace(/(\d)\.(\d)/g, "$1§$2").replace(/[’']/g, "").replace(/[^a-z0-9§\s]/g, " ").replace(/§/g, ".")
+    .replace(/\b(king|queen)s? side\b/g, "$1side")
+    .split(/\s+/).filter(Boolean);
+}
+
+// Each word becomes atoms; a word that can mean two things gives two choices.
+function atomsOf(ws) {
+  const out = [];
+  for (const w of ws) {
+    let m;
+    if (w in PIECE_WORDS) out.push([{ t: "piece", v: PIECE_WORDS[w] }]);
+    else if (CAPTURE.has(w)) out.push([{ t: "x" }]);
+    else if (CASTLE.has(w)) out.push([{ t: "castle" }]);
+    else if (w in SIDE) out.push([{ t: "side", v: SIDE[w] }]);
+    else if (PROMOTE.has(w)) out.push([{ t: "promote" }]);
+    else if (w in MAYBE_RANK) out.push([{ t: "rank", v: MAYBE_RANK[w] }, null]);
+    else if (FILLER.has(w)) continue;
+    else if (w in FILE_WORDS) out.push([{ t: "file", v: FILE_WORDS[w] }]);
+    else if (w in RANK_WORDS) out.push([{ t: "rank", v: RANK_WORDS[w] }]);
+    else if (w === "before") out.push([{ t: "file", v: 1 }], [{ t: "rank", v: 3 }]);
+    else if ((m = w.match(/^([a-h])([1-8])(?:([a-h])([1-8]))?$/))) {
+      for (let i = 1; i < 5 && m[i]; i += 2) out.push([{ t: "file", v: m[i].charCodeAt(0) - 97 }], [{ t: "rank", v: +m[i + 1] - 1 }]);
+    } else return null;   // a word we don't know: don't guess around it
+  }
+  return out;
+}
+
+function readings(choices) {
+  let all = [[]];
+  for (const options of choices) {
+    const next = [];
+    for (const r of all) for (const o of options) next.push(o ? [...r, o] : r);
+    all = next;
+    if (all.length > 64) return all.slice(0, 64);
+  }
+  return all;
+}
+
+const sq = (f, r) => "abcdefgh"[f] + (r + 1);
+
+// Grammar: [piece] [from-file] [from-rank] [takes] file rank [promote] [piece], or castle [side].
+function parseAtoms(atoms) {
+  if (!atoms.length) return null;
+  if (atoms.some(a => a.t === "castle")) {
+    const rest = atoms.filter(a => a.t !== "castle");
+    if (!rest.length) return { castle: "any" };
+    return rest.length === 1 && rest[0].t === "side" ? { castle: rest[0].v } : null;
+  }
+  const spec = { piece: null, to: null, fromFile: null, fromRank: null, capture: false, promotion: null };
+  let i = 0;
+  if (atoms[0].t === "piece") spec.piece = atoms[i++].v;
+  const body = [];
+  while (i < atoms.length && atoms[i].t !== "promote" && atoms[i].t !== "piece") body.push(atoms[i++]);
+  if (i < atoms.length) {
+    if (atoms[i].t === "promote") i++;
+    if (i !== atoms.length - 1 || atoms[i].t !== "piece" || !"qrbn".includes(atoms[i].v)) return null;
+    spec.promotion = atoms[i].v;
+  }
+  const units = [];
+  for (let j = 0; j < body.length; j++) {
+    const a = body[j];
+    if (a.t === "file" && body[j + 1]?.t === "rank") { units.push({ t: "sq", f: a.v, r: body[j + 1].v }); j++; }
+    else if (a.t === "file" || a.t === "rank" || a.t === "x") units.push(a);
+    else return null;
+  }
+  const dest = units.pop();
+  if (!dest || dest.t !== "sq") return null;
+  spec.to = sq(dest.f, dest.r);
+  if (units.at(-1)?.t === "x") { spec.capture = true; units.pop(); }
+  if (units.length > 1) return null;
+  const from = units[0];
+  if (from?.t === "sq") { spec.fromFile = from.f; spec.fromRank = from.r; }
+  else if (from?.t === "file") spec.fromFile = from.v;
+  else if (from?.t === "rank") spec.fromRank = from.v;
+  else if (from) return null;
+  return spec;
+}
+
+const SAN = /^([NBRQK])?([a-h])?([1-8])?[-x:]?([a-h][1-8])(?:=?([NBRQnbrq]))?[+#!?]*$/;
+
+function typedSpecs(raw) {
+  const t = raw.trim();
+  if (/\s/.test(t)) return null;
+  if (/^(o-o-o|0-0-0)[+#]?$/i.test(t)) return [{ castle: "q" }];
+  if (/^(o-o|0-0)[+#]?$/i.test(t)) return [{ castle: "k" }];
+  let m = t.match(/^([a-h][1-8])-?([a-h][1-8])([nbrq])?$/);
+  if (m) return [{ uci: m[1] + m[2] + (m[3] || "") }];
+  m = t.match(SAN) || (/^[nrqk][a-h1-8x]/.test(t) && (t[0].toUpperCase() + t.slice(1)).match(SAN));
+  if (!m) return null;
+  return [{ piece: (m[1] || "p").toLowerCase(), fromFile: m[2] ? m[2].charCodeAt(0) - 97 : null,
+            fromRank: m[3] ? +m[3] - 1 : null, to: m[4], capture: t.includes("x"),
+            promotion: m[5] ? m[5].toLowerCase() : null }];
+}
+
+function spokenSpecs(text) {
+  const choices = atomsOf(words(text));
+  if (!choices) return [];
+  return readings(choices).map(parseAtoms).filter(Boolean);
+}
+
+function matching(spec) {
+  const moves = game.moves({ verbose: true });
+  if (spec.uci) return moves.filter(m => m.lan === spec.uci || (spec.uci.length === 4 && m.lan.slice(0, 4) === spec.uci));
+  if (spec.castle) return moves.filter(m => (spec.castle !== "q" && m.flags.includes("k")) || (spec.castle !== "k" && m.flags.includes("q")));
+  const piece = spec.piece || "p";
+  return moves.filter(m => {
+    if (m.piece !== piece || m.to !== spec.to) return false;
+    if (spec.fromFile != null && m.from.charCodeAt(0) - 97 !== spec.fromFile) return false;
+    if (spec.fromRank != null && +m.from[1] - 1 !== spec.fromRank) return false;
+    const takes = m.flags.includes("c") || m.flags.includes("e");
+    if (spec.capture && !takes) return false;
+    if (piece === "p" && takes && !spec.capture && spec.fromFile == null) return false;  // pawns say "takes"
+    if (spec.promotion && m.promotion !== spec.promotion) return false;
+    return true;
+  });
+}
+
+function readMove(text) {
+  const specs = typedSpecs(text) || spokenSpecs(text);
+  if (!specs.length) return { status: "unclear", moves: [] };
+  const found = new Map();
+  for (const s of specs) for (const m of matching(s)) found.set(m.lan, m);
+  const moves = [...found.values()];
+  return { status: moves.length === 1 ? "move" : moves.length ? "ambiguous" : "illegal", moves };
+}
+
+// ------------------------------------------------------------------ commands and numbers
+const SMALL = { zero: 0, oh: 0, one: 1, two: 2, to: 2, too: 2, three: 3, four: 4, for: 4, five: 5, six: 6,
+  seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
+  sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19 };
+const TENS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+
+function toNumber(ws) {
+  ws = ws.filter(w => w !== "and" && w !== "a");
+  if (!ws.length) return null;
+  const joined = ws.join("");
+  if (/^\d+(\.\d+)?$/.test(joined)) return Number(joined);
+  const p = ws.indexOf("point");
+  if (p >= 0) {
+    const whole = p ? toNumber(ws.slice(0, p)) : 0;
+    const frac = ws.slice(p + 1).map(w => (/^\d$/.test(w) ? w : SMALL[w] <= 9 ? SMALL[w] : "x")).join("");
+    return whole != null && /^\d+$/.test(frac) ? Number(`${whole}.${frac}`) : null;
+  }
+  const val = w => (/^\d+$/.test(w) ? Number(w) : w in SMALL ? SMALL[w] : w in TENS ? TENS[w] : null);
+  if (ws.length > 1 && ws.every(w => val(w) != null && val(w) <= 9)) return Number(ws.map(val).join(""));  // one five zero zero
+  if (!ws.includes("hundred") && !ws.includes("thousand") && ws.length >= 2) {                      // twelve fifty
+    const head = val(ws[0]), rest = toNumber(ws.slice(1));
+    if (head >= 10 && head < 100 && rest != null && rest > 0 && rest < 100) return head * 100 + rest;
+  }
+  let total = 0, cur = 0;
+  for (const w of ws) {
+    if (val(w) != null) cur += val(w);
+    else if (w === "hundred") cur = (cur || 1) * 100;
+    else if (w === "thousand") { total += (cur || 1) * 1000; cur = 0; }
+    else return null;
+  }
+  return total + cur;
+}
+
+function parseCommand(ws) {
+  const s = ws.join(" ");
+  let m;
+  if (/^(new game|newgame|restart|start over|reset)$/.test(s)) return ["new"];
+  if ((m = s.match(/^(?:color|colour|collar|play|play as|side) (white|black)$/))) return ["color", m[1]];
+  if ((m = s.match(/^(?:elo|hello|ello|e l o|level) ?(.*)$/))) return ["elo", toNumber(m[1].split(" ").filter(Boolean))];
+  if ((m = s.match(/^(?:time|thinking time) ?(.*)$/))) {
+    return ["time", toNumber(m[1].split(" ").filter(w => !/^(seconds?|secs?|s)$/.test(w)))];
+  }
+  if (/^(undo|take back|takeback|take it back)$/.test(s)) return ["undo"];
+  if (/^(repeat|again|say again|repeat that)$/.test(s)) return ["repeat"];
+  if (/^(board|show board|show the board|hide board|hide the board)$/.test(s)) return ["board"];
+  if (/^(help|commands)$/.test(s)) return ["help"];
+  if ((m = s.match(/^(?:speak|voice|sound) (on|off)$/))) return ["speak", m[1] === "on"];
+  return null;
+}
+
+// ------------------------------------------------------------------ Stockfish in a worker
+const SF = "https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/";
+const engine = { worker: null, min: 1320, max: 3190, name: "" };
+let pending = null, chain = Promise.resolve(), engineReady;
+
+// The engine script reads where its .wasm is from the worker URL's #hash.
+function engineWorker(script, wasm) {
+  const src = `self.addEventListener("unhandledrejection", e => postMessage("startup error: " + (e.reason?.message || e.reason)));
+importScripts(${JSON.stringify(SF + script)});`;
+  const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+  return new Worker(wasm ? `${url}#${encodeURIComponent(SF + wasm)}` : url);
+}
+
+function bootEngine(script, wasm, name, wait) {
+  return new Promise((resolve, reject) => {
+    let w;
+    try { w = engineWorker(script, wasm); } catch (e) { reject(e); return; }
+    const fail = e => { clearTimeout(timer); w.terminate(); reject(e); };
+    const timer = setTimeout(() => fail(new Error("timeout")), wait);
+    w.onerror = fail;
+    w.onmessage = e => {
+      const line = String(e.data);
+      if (/abort|failed|error|refused/i.test(line) && !line.startsWith("info")) return fail(new Error(line));
+      const m = line.match(/^option name UCI_Elo type spin default \d+ min (\d+) max (\d+)/);
+      if (m) { engine.min = +m[1]; engine.max = +m[2]; }
+      if (line.startsWith("uciok")) {
+        clearTimeout(timer);
+        w.onerror = null;
+        w.onmessage = ev => {
+          const text = String(ev.data);
+          if (pending && text.startsWith(pending.kind)) { const p = pending; pending = null; p.resolve(text); }
+        };
+        engine.worker = w; engine.name = name;
+        send("setoption name UCI_LimitStrength value true");   // before any search is queued
+        send(`setoption name UCI_Elo value ${clampElo(state.elo)}`);
+        resolve();
+      }
+    };
+    w.postMessage("uci");
+  });
+}
+
+function startEngine() {
+  engineReady = bootEngine("stockfish-19-lite-single.js", "stockfish-19-lite-single.wasm", "Stockfish 19 lite", 30000)
+    .catch(() => bootEngine("stockfish-19-asm.js", null, "Stockfish 19 (JavaScript build)", 90000))
+    .then(() => render())
+    .catch(() => { status("Stockfish couldn't start on this phone. Try reloading the page.", true); throw new Error("no engine"); });
+  engineReady.catch(() => {});
+}
+
+function queue(job) {
+  const run = chain.then(() => engineReady).then(job);
+  chain = run.catch(() => {});
+  return run;
+}
+function send(cmd) { engine.worker.postMessage(cmd); }
+function ask(kind, cmds) {
+  return new Promise(resolve => { pending = { kind, resolve }; cmds.forEach(send); });
+}
+function applyElo() {
+  queue(() => {
+    send("setoption name UCI_LimitStrength value true");
+    send(`setoption name UCI_Elo value ${clampElo(state.elo)}`);
+    return ask("readyok", ["isready"]);
+  });
+}
+const clampElo = e => Math.max(engine.min, Math.min(engine.max, Math.round(e)));
+
+// ------------------------------------------------------------------ game
+let state = { color: "w", elo: 1500, think: 1, speak: false, moves: [] };
+let game = new Chess();
+let log = [];                  // one entry per move: {color, line, words, from, to}
+let thinking = false, searchToken = 0, boardShown = false;
+let tts = null, speechUnlocked = false;
+
+function numbered(m) {
+  return `${game.moveNumber()}${game.turn() === "w" ? "." : "..."} ${m.san}`;
+}
+function moveWords(m) {
+  let text;
+  if (m.flags.includes("k")) text = "castles kingside";
+  else if (m.flags.includes("q")) text = "castles queenside";
+  else {
+    const out = [PIECE_NAME[m.piece]];
+    if (game.moves({ verbose: true }).some(o => o.to === m.to && o.from !== m.from && o.piece === m.piece)) out.push("from " + m.from.toUpperCase());
+    if (m.captured) out.push("takes");
+    out.push(m.to.toUpperCase());
+    if (m.promotion) out.push("promotes to " + PIECE_NAME[m.promotion]);
+    text = out.join(" ");
+  }
+  return text + (m.san.endsWith("#") ? ", checkmate" : m.san.endsWith("+") ? ", check" : "");
+}
+function push(m) {
+  const entry = { color: m.color, line: numbered(m), words: moveWords(m), from: m.from, to: m.to, check: /[+#]$/.test(m.san) };
+  game.move({ from: m.from, to: m.to, promotion: m.promotion });
+  log.push(entry);
+  state.moves.push(m.lan);
+  return entry;
+}
+function result() {
+  if (game.isCheckmate()) return game.turn() === state.color ? "Checkmate. Stockfish wins." : "Checkmate. You win.";
+  if (game.isStalemate()) return "Draw by stalemate.";
+  if (game.isInsufficientMaterial()) return "Draw: insufficient material.";
+  if (game.isThreefoldRepetition()) return "Draw by repetition.";
+  if (game.isDrawByFiftyMoves()) return "Draw by the 50-move rule.";
+  return null;
+}
+function replay(moves) {
+  game = new Chess(); log = []; state.moves = [];
+  for (const lan of moves || []) {
+    const m = game.moves({ verbose: true }).find(x => x.lan === lan);
+    if (!m) break;
+    push(m);
+  }
+}
+
+async function engineTurn() {
+  if (result() || game.turn() === state.color) return;
+  const token = ++searchToken;
+  thinking = true; render();
+  let line;
+  try {
+    line = await queue(() => ask("bestmove", [
+      "position startpos" + (state.moves.length ? " moves " + state.moves.join(" ") : ""),
+      `go movetime ${Math.round(state.think * 1000)}`]));
+  } catch { thinking = false; render(); return; }
+  if (token !== searchToken) return;   // taken back or restarted meanwhile
+  thinking = false;
+  const best = line.split(/\s+/)[1];
+  const m = game.moves({ verbose: true }).find(x => x.lan === best);
+  if (!m) { message("Stockfish didn't find a move.", true); render(); return; }
+  const entry = push(m);
+  save(); render(true);
+  const end = result();
+  speak(end ? `${entry.words}. ${end}` : entry.words);
+}
+
+function newGame() {
+  searchToken++; thinking = false;
+  replay([]);
+  queue(() => { send("ucinewgame"); return ask("readyok", ["isready"]); });
+  save(); render();
+  engineTurn();
+}
+
+function undo() {
+  const own = state.moves.length - (state.color === "w" ? 0 : 1);
+  if (own <= 0) { message("Nothing to undo."); return; }
+  searchToken++; thinking = false;
+  const moves = [...state.moves];
+  let popped = 0;
+  const turnAfter = n => (n % 2 === 0 ? "w" : "b");
+  while (moves.length && (popped === 0 || turnAfter(moves.length) !== state.color)) { moves.pop(); popped++; }
+  replay(moves);
+  save(); render();
+  message("Taken back. Your move.");
+}
+
+function handle(text) {
+  const ws = words(text);
+  if (!ws.length) return;
+  const cmd = parseCommand(ws);
+  if (cmd) return run(cmd);
+  if (result()) return message("The game is over. Say “new game” to play again.", true);
+  if (thinking) return message("Wait for Stockfish's move.", true);
+  const { status: st, moves } = readMove(text);
+  if (st === "move") {
+    message("");
+    push(moves[0]);
+    save(); render();
+    const end = result();
+    if (end) speak(end); else engineTurn();
+  } else if (st === "ambiguous" && new Set(moves.map(m => m.from)).size === 1) {
+    message(`Promote to what? Say e.g. “pawn ${moves[0].to} queen”.`, true);
+  } else if (st === "ambiguous") {
+    const firsts = [...new Map(moves.map(m => [m.from, m])).values()];
+    const ex = firsts[0];
+    message(`Which one: ${firsts.map(m => m.san).join(" or ")}? Add the starting square, e.g. “${PIECE_NAME[ex.piece]} ${ex.from} ${ex.to}”.`, true);
+  } else if (st === "illegal") {
+    message(`Not a legal move: “${text}”.`, true);
+  } else {
+    message(`Didn't catch “${text}”. Please say it again.`, true);
+  }
+}
+
+function run([name, value]) {
+  if (name === "new") { newGame(); message("New game."); }
+  else if (name === "color") { state.color = value[0]; newGame(); message(`New game. You're ${value}.`); }
+  else if (name === "elo") {
+    if (value == null || value < 100) return message("Give the Elo as a number, e.g. “elo 1500”.", true);
+    setElo(value);
+  } else if (name === "time") {
+    if (value == null || value <= 0) return message("Give the time in seconds, e.g. “time 2”.", true);
+    setThink(value);
+  } else if (name === "undo") undo();
+  else if (name === "repeat") {
+    const last = [...log].reverse().find(e => e.color !== state.color);
+    if (!last) return message("No reply to repeat yet.");
+    render(); flash(); speak(last.words);
+  } else if (name === "board") { boardShown = !boardShown; render(); }
+  else if (name === "help") { $("help").open = true; $("help").scrollIntoView({ behavior: "smooth" }); }
+  else if (name === "speak") { state.speak = value; save(); render(); message(value ? "Replies will be spoken." : "Replies won't be spoken."); }
+}
+
+function setElo(value) {
+  const elo = clampElo(value);
+  state.elo = elo; save(); applyElo(); render();
+  message(elo === Math.round(value) ? `Elo ${elo}.` : `Elo ${elo} (Stockfish allows ${engine.min} to ${engine.max}).`);
+}
+function setThink(value) {
+  state.think = Math.round(Math.max(0.1, Math.min(60, value)) * 10) / 10;
+  save(); render();
+  message(`Stockfish thinks ${state.think} s per move.`);
+}
+
+// ------------------------------------------------------------------ speech out (optional)
+function speak(text) {
+  if (!state.speak || !text) return;
+  if (tts) { tts.speak(text).catch(() => fallbackSpeak(text)); return; }
+  fallbackSpeak(text);
+}
+function fallbackSpeak(text) {
+  try {
+    speechSynthesis.cancel();
+    speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+  } catch { /* no voice here: the reply is on screen */ }
+}
+function unlockSpeech() {   // iPhones only speak after a tap has started speech once
+  if (speechUnlocked || !state.speak || tts) return;
+  speechUnlocked = true;
+  try { speechSynthesis.speak(new SpeechSynthesisUtterance("")); } catch { /* ignore */ }
+}
+
+// ------------------------------------------------------------------ screen
+function message(text, warn = false) { const el = $("msg"); el.textContent = text; el.classList.toggle("warn", warn); }
+function status(text, warn = false) { $("status").textContent = text; $("status").style.color = warn ? "var(--accent)" : ""; }
+function flash() { const r = $("reply"); r.classList.add("flash"); setTimeout(() => r.classList.remove("flash"), 700); }
+
+function render(fresh = false) {
+  const side = state.color === "w" ? "white" : "black";
+  if (engine.worker) status(`You're ${side} · Elo ${state.elo} · ${state.think} s`);
+  const end = result();
+  const reply = [...log].reverse().find(e => e.color !== state.color);
+  const mine = [...log].reverse().find(e => e.color === state.color);
+  const card = $("reply");
+  card.classList.toggle("thinking", thinking);
+  card.classList.toggle("check", !!(reply && reply === log.at(-1) && reply.check));
+  if (thinking) {
+    $("who").textContent = engine.worker ? "Stockfish is thinking…" : "Loading Stockfish…";
+    $("move").textContent = reply ? reply.line : "…";
+    $("words").textContent = reply ? reply.words : "";
+  } else if (end) {
+    $("who").textContent = "Game over";
+    $("move").textContent = end.includes("You win") ? "You win" : end.includes("Stockfish wins") ? "Stockfish wins" : "Draw";
+    $("words").textContent = log.length ? `${end} Last move ${log.at(-1).line}.` : end;
+  } else if (reply) {
+    $("who").textContent = "Stockfish";
+    $("move").textContent = reply.line;
+    $("words").textContent = reply.words.charAt(0).toUpperCase() + reply.words.slice(1);
+  } else {
+    $("who").textContent = `You're ${side}`;
+    $("move").textContent = "Your move";
+    $("words").textContent = engine.worker ? "Say your first move, e.g. “pawn e4”." : "Loading Stockfish…";
+  }
+  $("mine").textContent = mine ? `You: ${mine.line}` : "";
+  if (fresh) flash();
+  $("sWhite").setAttribute("aria-pressed", String(state.color === "w"));
+  $("sBlack").setAttribute("aria-pressed", String(state.color === "b"));
+  if (document.activeElement !== $("elo")) $("elo").value = state.elo;
+  $("eloRange").value = state.elo;
+  $("elo").min = $("eloRange").min = engine.min; $("elo").max = $("eloRange").max = engine.max;
+  const t = String(state.think), sel = $("think");
+  if (![...sel.options].some(o => o.value === t)) sel.add(new Option(`${t} s`, t));
+  sel.value = t;
+  $("speak").checked = state.speak;
+  $("bBoard").textContent = boardShown ? "Hide board" : "Board";
+  drawBoard();
+}
+
+function drawBoard() {
+  const el = $("board");
+  el.hidden = !boardShown;
+  if (!boardShown) return;
+  const white = state.color === "w";
+  const ranks = white ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
+  const files = white ? [0, 1, 2, 3, 4, 5, 6, 7] : [7, 6, 5, 4, 3, 2, 1, 0];
+  const last = log.at(-1);
+  const cells = [];
+  for (const r of ranks) {
+    cells.push(`<div class="c">${r + 1}</div>`);
+    for (const f of files) {
+      const name = sq(f, r), p = game.get(name);
+      const cls = [(f + r) % 2 ? "l" : "d", last && (last.from === name || last.to === name) ? "hl" : "", p ? p.color : ""].join(" ");
+      cells.push(`<div class="${cls}" aria-label="${name}${p ? " " + (p.color === "w" ? "white " : "black ") + PIECE_NAME[p.type] : ""}">${p ? GLYPH[p.type] + "\uFE0E" : ""}</div>`);
+    }
+  }
+  cells.push('<div class="c"></div>', ...files.map(f => `<div class="c">${"abcdefgh"[f]}</div>`));
+  el.innerHTML = cells.join("");
+}
+
+// ------------------------------------------------------------------ saving
+function save() {
+  try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* private mode: fine */ }
+}
+function load(data) {
+  let saved = data && Array.isArray(data.moves) ? data : null;
+  if (!saved) { try { saved = JSON.parse(localStorage.getItem(STORE)); } catch { saved = null; } }
+  if (saved && typeof saved === "object") {
+    if (saved.color === "w" || saved.color === "b") state.color = saved.color;
+    if (Number.isFinite(saved.elo)) state.elo = saved.elo;
+    if (Number.isFinite(saved.think) && saved.think > 0) state.think = saved.think;
+    state.speak = saved.speak === true;
+    replay(Array.isArray(saved.moves) ? saved.moves.filter(x => typeof x === "string") : []);
+  }
+}
+
+// ------------------------------------------------------------------ wiring
+function start(data) {
+  load(data);
+  render();
+  startEngine();
+  self.claude?.hot?.snapshot?.(() => state);
+  engineTurn();   // waits for the engine; plays only if it's Stockfish's turn
+
+  $("form").addEventListener("submit", e => {
+    e.preventDefault();
+    const input = $("say"), text = input.value;
+    input.value = "";
+    input.focus();          // keep the keyboard (and its microphone) up for the next move
+    unlockSpeech();
+    handle(text);
+  });
+  $("bBoard").addEventListener("click", () => run(["board"]));
+  $("bUndo").addEventListener("click", () => run(["undo"]));
+  $("bRepeat").addEventListener("click", () => { unlockSpeech(); run(["repeat"]); });
+  $("bNew").addEventListener("click", () => run(["new"]));
+  $("sWhite").addEventListener("click", () => state.color !== "w" && run(["color", "white"]));
+  $("sBlack").addEventListener("click", () => state.color !== "b" && run(["color", "black"]));
+  $("elo").addEventListener("change", e => { const v = Number(e.target.value); if (v >= 100) setElo(v); else render(); });
+  $("eloRange").addEventListener("input", e => { $("elo").value = e.target.value; });
+  $("eloRange").addEventListener("change", e => setElo(Number(e.target.value)));
+  $("think").addEventListener("change", e => setThink(Number(e.target.value)));
+  $("speak").addEventListener("change", e => { state.speak = e.target.checked; save(); unlockSpeech(); });
+
+  self.claude?.use?.("tts").then(t => { tts = t; }).catch(() => {});
+}
+
+const hot = self.claude?.hot;
+if (hot?.ready) hot.ready(start); else start(hot?.data ?? {});
+
+// for tests
+self.__coach = { readMove: t => readMove(t), parseCommand: t => parseCommand(words(t)), toNumber: t => toNumber(words(t)),
+  get game() { return game; }, get state() { return state; }, get log() { return log; }, get thinking() { return thinking; },
+  handle, engine };
+}
