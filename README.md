@@ -22,8 +22,8 @@ in a script, from the small npm package `stockfish-19-lite-wasm`. The browser ch
 script against a pinned hash, and the page checks the decoded bytes against the SHA-256 of
 the official `stockfish@19.0.1` file before running them. The official loader for those
 bytes, `stockfish-19-lite-single.js` (unchanged, GPL-3.0), is kept in `phone/`. (The
-`stockfish` npm package itself is over 200 MB, more than jsDelivr serves, which is why
-earlier versions of the page couldn't start the engine.) On an iPhone or iPad the engine
+`stockfish` npm package itself is over 200 MB, likely more than jsDelivr will serve, which
+would explain why earlier versions of the page couldn't start the engine.) On an iPhone or iPad the engine
 runs in the page itself; elsewhere it runs in a background thread (`engine.js`). If both
 fail, the page tries Stockfish's JavaScript build from jsDelivr and then unpkg. If nothing
 starts, a small built-in engine (`builtin.js`) plays instead and the page says so; it's
