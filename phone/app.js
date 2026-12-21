@@ -1,7 +1,7 @@
-// Voice chess coach for the phone: say (with the keyboard's microphone) or type a move,
-// Stockfish answers. A move is played only when what was entered matches exactly one
-// legal move; otherwise the page asks again. Stockfish runs here, on the phone: see the
-// "Stockfish" section below for where it comes from.
+// Voice chess coach for the phone: say (with the keyboard's microphone, which then keeps
+// listening: see "hands-free") or type a move, Stockfish answers. A move is played only when
+// what was entered matches exactly one legal move; otherwise the page asks again. Stockfish
+// runs here, on the phone: see the "Stockfish" section below for where it comes from.
 let Chess;
 try {
   ({ Chess } = await import("https://cdn.jsdelivr.net/npm/chess.js@1.4.0/dist/esm/chess.js"));
@@ -35,7 +35,7 @@ const FILLER = new Set(["on", "from", "at", "the", "square", "check", "mate", "c
   "goes", "go", "please", "and", "um", "uh", "er", "then", "my", "piece", "plus", "with"]);
 
 function words(text) {
-  return text.toLowerCase()
+  return text.toLowerCase().replace(/ı/g, "i").normalize("NFD").replace(/[\u0300-\u036f]/g, "")   // Turkish letters too
     .replace(/(\d)\.(\d)/g, "$1§$2").replace(/[’']/g, "").replace(/[^a-z0-9§\s]/g, " ").replace(/§/g, ".")
     .replace(/\b(king|queen)s? side\b/g, "$1side")
     .split(/\s+/).filter(Boolean);
@@ -199,7 +199,17 @@ function parseCommand(ws) {
   const s = ws.join(" ");
   let m;
   if (/^(new game|newgame|restart|start over|reset)$/.test(s)) return ["new"];
-  if ((m = s.match(/^(?:color|colour|collar|play|play as|side) (white|black)$/))) return ["color", m[1]];
+  // Your side: "I'm white", "I'll play black", "new game as black", "color white"; Turkish
+  // "beyazım" / "ben siyahım". A bare "white" isn't enough: talk nearby could say it.
+  const NEW = "(?:new game|start(?: a)?(?: new)? game|start over|restart)";
+  const ME = "(?:i m|im|i am|ill be|i ll be|i will be|ill play|i ll play|i will play|i play|i want to be|i want to play|" +
+    "i wanna be|i wanna play|let me be|let me play|ill take|i ll take|i take|i m playing|im playing|i am playing|" +
+    "lets play|let s play|play as|play|playing|color|colour|collar|side)";
+  const COLOR = "(white|whites|wight|black|blacks)";
+  if ((m = s.match(new RegExp(`^(?:${NEW}(?: and)? )?${ME} (?:as |the |with )?${COLOR}(?: pieces| side| please| now| this time| again)?$`))) ||
+      (m = s.match(new RegExp(`^${NEW}(?: as| with| on)? ${COLOR}$`))))
+    return ["color", m[1].startsWith("w") ? "white" : "black"];
+  if ((m = s.match(/^(?:ben (beyaz|siyah)(?:im)?|(beyaz|siyah)im)$/))) return ["color", (m[1] || m[2]) === "beyaz" ? "white" : "black"];
   const t = s.replace(/^(?:please )?(?:set|change|make|put|switch)(?: the| your| its| stockfish(?:s)?| opponent(?:s)?)* /, "");
   const ELO = "(?:elo|hello|ello|e l o|eloh|ilo|level|rating|strength)(?: rating| level)?";
   if ((m = t.match(new RegExp(`^${ELO} ?(.*)$`)) || t.match(new RegExp(`^(.+?) ?${ELO}$`))))
@@ -223,7 +233,7 @@ function parseCommand(ws) {
 // stockfish@19.0.1 file before running them. Stockfish's own loader for those bytes,
 // stockfish-19-lite-single.js (from the npm package stockfish@19.0.1, unchanged), is kept
 // beside this file. Fallbacks: Stockfish's JavaScript build, then a small built-in engine.
-const PAGE_VERSION = "2026-12-21.4";
+const PAGE_VERSION = "2026-12-21.5";
 const LITE = {
   urls: ["https://cdn.jsdelivr.net/npm/stockfish-19-lite-wasm@19.0.1/stockfish-19-lite-single.wasm.js",
          "https://unpkg.com/stockfish-19-lite-wasm@19.0.1/stockfish-19-lite-single.wasm.js"],
@@ -260,7 +270,7 @@ async function saveTrace() {
   writing = false;
   if (writeAgain) { writeAgain = false; saveTrace(); }
 }
-self.claude?.use?.("db").then(d => { store = d; saveTrace(); }).catch(() => {});
+self.claude?.use?.("db").then(d => { store = d; saveTrace(); if (d) syncSaved(); }).catch(() => {});
 addEventListener("error", e => note(`page error: ${e.message}`));
 addEventListener("unhandledrejection", e => note(`page error: ${e.reason?.message || e.reason}`));
 
@@ -410,7 +420,7 @@ async function bootAny() {
       note(`try ${i + 1} worked in ${((performance.now() - t) / 1000).toFixed(1)} s`);
       $("engineNote").textContent = engine.builtIn
         ? "Stockfish couldn't start, so you're playing this page's small built-in engine: much weaker than Stockfish, and its Elo is only a rough guide. Reload to try Stockfish again."
-        : `${engine.name} runs on this phone. Your moves never leave it; only the engine itself is downloaded when the page opens.`;
+        : `${engine.name} runs on this phone; only the engine itself is downloaded when the page opens. Your game and settings are kept in this private artifact's own storage, so they're there next time.`;
       eloCommands(clampElo(state.elo)).forEach(send);   // before any search is queued
       return;
     } catch (e) {
@@ -575,16 +585,22 @@ function handle(text) {
   if (!ws.length) return;
   const cmd = parseCommand(ws);
   if (cmd) return run(cmd);
-  if (result()) return message("The game is over. Say “new game” to play again.", true);
-  if (thinking) return message("Wait for Stockfish's move.", true);
-  const { status: st, moves } = readMove(text);
-  if (st === "move") {
-    message("");
-    push(moves[0]);
-    save(); render();
-    const end = result();
-    if (end) speak(end); else engineTurn();
-  } else if (st === "ambiguous" && new Set(moves.map(m => m.from)).size === 1) {
+  if (result()) return message("The game is over. Say “new game” or “I'm white” to play again.", true);
+  if (thinking) return message(`Wait for ${them()}'s move.`, true);
+  const r = readMove(text);
+  if (r.status === "move") play(r.moves[0]); else explain(r, text);
+}
+
+function play(m) {
+  message("");
+  push(m);
+  save(); render();
+  const end = result();
+  if (end) speak(end); else engineTurn();
+}
+
+function explain({ status: st, moves }, text) {
+  if (st === "ambiguous" && new Set(moves.map(m => m.from)).size === 1) {
     message(`Promote to what? Say e.g. “pawn ${moves[0].to} queen”.`, true);
   } else if (st === "ambiguous") {
     const firsts = [...new Map(moves.map(m => [m.from, m])).values()];
@@ -599,7 +615,14 @@ function handle(text) {
 
 function run([name, value]) {
   if (name === "new") { newGame(); message("New game."); }
-  else if (name === "color") { state.color = value[0]; newGame(); message(`New game. You're ${value}.`); }
+  else if (name === "color") {
+    const c = value[0], fresh = state.moves.length <= (c === "b" ? 1 : 0);
+    if (state.color === c && fresh && !result()) {   // already set up that way: nothing to restart
+      render();
+      return message(`You're ${value}.${game.turn() === c && !thinking && engine.post ? " Your move." : ""}`);
+    }
+    state.color = c; newGame(); message(`New game. You're ${value}.`);
+  }
   else if (name === "elo") {
     if (value == null || value < 100) return message("Give the Elo as a number, e.g. “elo 1500”.", true);
     setElo(value);
@@ -631,19 +654,132 @@ function setThink(value) {
 // ------------------------------------------------------------------ speech out (optional)
 function speak(text) {
   if (!state.speak || !text) return;
-  if (tts) { tts.speak(text).catch(() => fallbackSpeak(text)); return; }
+  hush(1500 + text.length * 90);   // the microphone may hear the page's own voice: don't take it as yours
+  const done = () => hush(700);
+  if (tts) { tts.speak(text).then(done, () => fallbackSpeak(text)); return; }
   fallbackSpeak(text);
 }
 function fallbackSpeak(text) {
   try {
     speechSynthesis.cancel();
-    speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+    const u = new SpeechSynthesisUtterance(text);
+    u.onend = u.onerror = () => hush(700);
+    speechSynthesis.speak(u);
   } catch { /* no voice here: the reply is on screen */ }
 }
 function unlockSpeech() {   // iPhones only speak after a tap has started speech once
   if (speechUnlocked || !state.speak || tts) return;
   speechUnlocked = true;
   try { speechSynthesis.speak(new SpeechSynthesisUtterance("")); } catch { /* ignore */ }
+}
+
+// ------------------------------------------------------------------ hands-free
+// Once the keyboard's microphone is on (or iPhone Voice Control), what you say keeps arriving
+// in the box, and the page acts on it by itself after a short pause, with no Play tap:
+//   - a command when the whole phrase is one ("I'm white", "new game", "undo", "elo 1200");
+//   - a move when the phrase is one that names its piece or "castle" ("knight f3"), ends in
+//     one ("so, knight f3"), or is one written move ("E4", "Nf3");
+//   - anything else is only shown as heard, so talk around you doesn't play moves.
+// A phrase that could still be finished ("knight", "pawn e8", "castle") waits a little longer
+// for the rest. Letters typed one at a time still wait for Play. The box's text isn't changed
+// while you talk (that can upset the iPhone's dictation): the page notes how much of it it
+// has dealt with, and empties the box when the keyboard goes away.
+const LIVE_PAUSE = 900, LIVE_WAIT = 1800;
+let mark = 0, markText = "", spoken = false, liveTimer = 0, quietUntil = 0;
+let unsure = "";   // the last move heard without its piece's name: Play plays it
+const COMPACT = /^(?:[nbrqk]?[a-h]?[1-8]?x?[a-h][1-8](?:=?[nbrq])?[+#]?|[a-h][1-8][a-h][1-8][nbrq]?|o-o(?:-o)?|0-0(?:-0)?)$/i;
+const squash = s => s.toLowerCase().replace(/[\s\p{P}\p{S}]/gu, "");
+
+function hush(ms) { quietUntil = Math.max(quietUntil, performance.now() + ms); }
+
+function fixMark() {   // dictation may revise text it already wrote: find the dealt-with part again
+  const v = $("say").value;
+  if (v.slice(0, mark) === markText) return;
+  const want = squash(markText);
+  let i = 0, got = "";
+  while (i < v.length && got.length < want.length) got += squash(v[i++]);
+  mark = got === want ? i : v.length;   // can't tell what changed: count it all as dealt with
+  markText = v.slice(0, mark);
+}
+function consume() {
+  const v = $("say").value;
+  mark = v.length; markText = v; spoken = false;
+  clearTimeout(liveTimer); liveTimer = 0;
+}
+function heard(text, note = "") {
+  const t = text.trim().replace(/\s+/g, " ");
+  $("heard").textContent = t ? `Heard: “${t}”${note ? ` (${note})` : ""}` : "";
+}
+
+// A move needs a piece's name or "castle" in what was said, or to be one written move.
+function strong(text, ws) {
+  const tokens = text.trim().split(/\s+/).map(t => t.replace(/[.,!?;:]+$/, "")).filter(Boolean);
+  return ws.some(w => w in PIECE_WORDS || CASTLE.has(w)) || (tokens.length === 1 && COMPACT.test(tokens[0]));
+}
+function spokenMove(text, ws) {   // {text, result} for the move the phrase is or ends with
+  const whole = readMove(text.trim());
+  if (whole.status !== "unclear" && strong(text, ws)) return { text: text.trim(), result: whole };
+  for (let i = 1; i < ws.length; i++) {
+    if (!(ws[i] in PIECE_WORDS || CASTLE.has(ws[i]))) continue;
+    const part = ws.slice(i).join(" "), r = readMove(part);
+    if (r.status !== "unclear") return { text: part, result: r };
+  }
+  return null;
+}
+
+function onSayInput(e) {
+  const t = e.inputType || "";
+  clearTimeout(liveTimer); liveTimer = 0;
+  if (!$("say").value) { consume(); heard(""); return; }   // emptied: start counting afresh
+  if (t.startsWith("insert") && !(t === "insertText" && (e.data || "").length <= 1)) spoken = true;   // words at a time
+  if (!spoken) return;
+  fixMark();
+  const pending = $("say").value.slice(mark).trim();
+  $("heard").textContent = pending ? `Hearing: “${pending}”` : "";
+  liveTimer = setTimeout(() => settle(false), LIVE_PAUSE);
+}
+
+function settle(late) {
+  liveTimer = 0;
+  fixMark();
+  const text = $("say").value.slice(mark);
+  if (!text.trim()) return consume();
+  unsure = "";
+  if (performance.now() < quietUntil) return consume();   // the page's own voice
+  const ws = words(text);
+  const cmd = ws.length ? parseCommand(ws) : null;
+  if (cmd) { consume(); heard(text); return run(cmd); }
+  const found = spokenMove(text, ws);
+  const unfinished = found && (found.result.status !== "move" || CASTLE.has(words(found.text).at(-1)));
+  if (found && !(unfinished && !late)) {
+    if (thinking) { liveTimer = setTimeout(() => settle(late), 300); return; }   // after the reply
+    consume(); heard(text);
+    if (result()) return message("The game is over. Say “new game” or “I'm white” to play again.", true);
+    return found.result.status === "move" ? play(found.result.moves[0]) : explain(found.result, found.text);
+  }
+  if (!late && (found || strong(text, ws))) { liveTimer = setTimeout(() => settle(true), LIVE_WAIT); return; }   // the rest may come
+  consume();
+  const r = readMove(text.trim());
+  if (r.status === "move") {   // a move, but said without its piece: could be talk nearby, so ask
+    unsure = text;
+    heard(text, "not played");
+    return message(`Say the piece too, e.g. “${PIECE_NAME[r.moves[0].piece]} ${r.moves[0].to}”, or tap Play.`, true);
+  }
+  if (ws[0] in PIECE_WORDS || CASTLE.has(ws[0])) {   // sounds like a move we couldn't make out
+    heard(text); return message(`Didn't catch a move in “${text.trim()}”. Please say it again.`, true);
+  }
+  heard(text, "not a move");
+}
+
+// Keep the screen on while playing, where the phone lets this page do that.
+let wake = null, wakeNoted = false;
+async function keepAwake() {
+  if (wake || !navigator.wakeLock || document.visibilityState !== "visible") return;
+  try {
+    wake = await navigator.wakeLock.request("screen");
+    wake.addEventListener("release", () => { wake = null; });
+    if (!wakeNoted) { wakeNoted = true; note("screen kept on"); }
+  } catch (e) { if (!wakeNoted) { wakeNoted = true; note(`screen can't be kept on here: ${e.name}`); } }
 }
 
 // ------------------------------------------------------------------ screen
@@ -675,7 +811,7 @@ function render(fresh = false) {
   } else {
     $("who").textContent = `You're ${side}`;
     $("move").textContent = "Your move";
-    $("words").textContent = engine.post ? "Say your first move, e.g. “pawn e4”." : engine.problems.length && !loading ? "" : loading;
+    $("words").textContent = engine.post ? (state.color === "w" ? "Say your first move, e.g. “pawn e4”." : "") : engine.problems.length && !loading ? "" : loading;
   }
   $("mine").textContent = mine ? `You: ${mine.line}` : "";
   if (fresh) flash();
@@ -714,37 +850,94 @@ function drawBoard() {
 }
 
 // ------------------------------------------------------------------ saving
+// Your side, the Elo, the thinking time and the game in progress are kept on the phone and,
+// because the Claude app may clear a page's own storage, also in this artifact's storage
+// (document coach/state), so nothing needs setting up again. The newer copy wins.
+const REMOTE = "coach/state";
+let remoteRead = false, remoteBusy = false, remoteAgain = false, changedSinceStart = false;
+let started; const startedOnce = new Promise(r => { started = r; });
 function save() {
+  state.savedAt = Date.now(); changedSinceStart = true;
   try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* private mode: fine */ }
+  saveRemote();
+}
+async function saveRemote() {
+  if (!store || !remoteRead) return;   // never write before knowing what's there
+  if (remoteBusy) { remoteAgain = true; return; }
+  remoteBusy = true;
+  try { await store.doc(REMOTE).set({ ...state, moves: [...state.moves] }); } catch { /* the phone's copy stays */ }
+  remoteBusy = false;
+  if (remoteAgain) { remoteAgain = false; saveRemote(); }
+}
+async function syncSaved() {
+  await startedOnce;
+  let snap;
+  try { snap = await withTimeout(store.doc(REMOTE).get(), 10000, "no answer in 10 s"); }
+  catch (e) { note(`saved game: artifact storage unreadable (${e?.message || e})`); return; }
+  if (!snap.exists) {
+    if (snap.metadata?.fromCache) { note("saved game: artifact storage not reachable"); return; }
+    remoteRead = true;
+    note("saved game: none in artifact storage yet");
+    if (state.savedAt) saveRemote();
+    return;
+  }
+  remoteRead = true;
+  const remote = snap.data() || {};
+  if (!changedSinceStart && (remote.savedAt || 0) > (state.savedAt || 0)) {
+    searchToken++; thinking = false;
+    load(remote);
+    try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* fine */ }
+    note("saved game: taken from artifact storage");
+    applyElo(); render(); engineTurn();
+  } else {
+    note("saved game: the phone's copy is current");
+    if ((state.savedAt || 0) > (remote.savedAt || 0)) saveRemote();
+  }
 }
 function load(data) {
-  let saved = data && Array.isArray(data.moves) ? data : null;
-  if (!saved) { try { saved = JSON.parse(localStorage.getItem(STORE)); } catch { saved = null; } }
-  if (saved && typeof saved === "object") {
-    if (saved.color === "w" || saved.color === "b") state.color = saved.color;
-    if (Number.isFinite(saved.elo)) state.elo = saved.elo;
-    if (Number.isFinite(saved.think) && saved.think > 0) state.think = saved.think;
-    state.speak = saved.speak === true;
-    replay(Array.isArray(saved.moves) ? saved.moves.filter(x => typeof x === "string") : []);
-  }
+  let saved = data && Array.isArray(data.moves) ? data : null, from = "the page";
+  if (!saved) { try { saved = JSON.parse(localStorage.getItem(STORE)); from = "this phone"; } catch { saved = null; } }
+  if (!saved || typeof saved !== "object") return "nothing saved on this phone";
+  if (saved.color === "w" || saved.color === "b") state.color = saved.color;
+  if (Number.isFinite(saved.elo)) state.elo = saved.elo;
+  if (Number.isFinite(saved.think) && saved.think > 0) state.think = saved.think;
+  state.speak = saved.speak === true;
+  state.savedAt = Number.isFinite(saved.savedAt) ? saved.savedAt : 0;
+  replay(Array.isArray(saved.moves) ? saved.moves.filter(x => typeof x === "string") : []);
+  if (result()) replay([]);   // that game is over: start the next one, same side
+  return `from ${from}, ${state.moves.length} moves`;
 }
 
 // ------------------------------------------------------------------ wiring
 function start(data) {
-  load(data);
+  const from = load(data);
   render();
   startEngine();
+  note(`saved game: ${from}`);
   self.claude?.hot?.snapshot?.(() => state);
   engineTurn();   // waits for the engine; plays only if it's Stockfish's turn
+  started();
 
+  const box = $("say");
   $("form").addEventListener("submit", e => {
     e.preventDefault();
-    const input = $("say"), text = input.value;
-    input.value = "";
-    input.focus();          // keep the keyboard (and its microphone) up for the next move
+    fixMark();
+    const pending = box.value.slice(mark), text = pending.trim() ? pending : unsure;
+    box.value = ""; consume(); unsure = "";
+    box.focus();          // keep the keyboard (and its microphone) up for the next move
     unlockSpeech();
-    handle(text);
+    heard("");
+    if (text.trim()) handle(text);
   });
+  box.addEventListener("input", onSayInput);
+  box.addEventListener("pointerdown", unlockSpeech);
+  box.addEventListener("focus", keepAwake);
+  box.addEventListener("blur", () => {   // the keyboard (and its microphone) went away: tidy up
+    if (liveTimer) return;
+    fixMark();
+    if (mark >= box.value.length) { box.value = ""; consume(); }
+  });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && document.activeElement === box) keepAwake(); });
   $("bBoard").addEventListener("click", () => run(["board"]));
   $("bUndo").addEventListener("click", () => run(["undo"]));
   $("bRepeat").addEventListener("click", () => { unlockSpeech(); run(["repeat"]); });
@@ -776,5 +969,5 @@ if (hot?.ready) hot.ready(start); else start(hot?.data ?? {});
 // for tests
 self.__coach = { readMove: t => readMove(t), parseCommand: t => parseCommand(words(t)), toNumber: t => toNumber(words(t)),
   get game() { return game; }, get state() { return state; }, get log() { return log; }, get thinking() { return thinking; },
-  handle, engine, trace };
+  handle, engine, trace, settle, get unsure() { return unsure; }, get mark() { return mark; } };
 }

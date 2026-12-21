@@ -9,9 +9,15 @@ nothing is sent anywhere, unless you choose to have the replies
 
 `phone/` holds a version that runs in a web page on the phone itself, with Stockfish
 running inside the page. iPhone web pages can't use the microphone directly, so you speak
-through the keyboard: tap the box, tap the microphone on the iPhone keyboard, say the move
-("knight f3"), then tap **Play**. You see what was heard before it's played, and it's played
-only if it matches exactly one legal move. The same commands work (`new game`,
+through the keyboard: tap the box and the microphone on the iPhone keyboard once, then just
+talk. Each spoken move ("knight f3") is played by itself after a short pause, with no Play
+tap, and the box keeps listening for the next one. Say "I'm white" or "I'm black" to start a
+game on that side. Without a tap, a move is played only if you name the piece or say
+"castle", so talk nearby isn't taken for a move; what was heard is shown under the box, and
+a move is played only if it matches exactly one legal move. (For no tapping at all, iPhone
+Voice Control listens all the time and types into the selected box.) Your side, the Elo,
+the thinking time and the game in progress are kept on the phone and in the artifact's own
+storage, so nothing needs setting up again; a finished game starts a new one. The same commands work (`new game`,
 `color black`, `elo 1500`, `time 2`, `undo`, `repeat`, `board`), and Settings has the same
 choices plus "Speak replies" (off by default). It's kept as a private Claude artifact
 named "Voice chess coach"; open it from the Claude app.

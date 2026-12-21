@@ -35,7 +35,8 @@ form{display:flex;gap:8px;margin-top:10px}
 button{font:inherit;font-weight:600;min-height:44px;padding:0 16px;border-radius:14px;border:2px solid var(--line);background:var(--field);color:var(--ink);cursor:pointer}
 button:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 #go{background:var(--accent);border-color:var(--accent);color:#fff}
-#msg{min-height:1.5em;margin:10px 2px 0;font-weight:600}
+#heard{min-height:1.4em;margin:8px 2px 0;font-size:14px;color:var(--muted);overflow-wrap:anywhere}
+#msg{min-height:1.5em;margin:4px 2px 0;font-weight:600;overflow-wrap:anywhere}
 #msg.warn{color:var(--accent)}
 #tools{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 #tools button{flex:1 1 auto}
@@ -82,6 +83,7 @@ a{color:inherit}
            placeholder="Tap, then the keyboard mic" aria-label="Your move or command">
     <button id="go" type="submit">Play</button>
   </form>
+  <p id="heard"></p>
   <p id="msg" role="status"></p>
 
   <div id="tools">
@@ -117,7 +119,9 @@ a{color:inherit}
 
   <details id="help">
     <summary>How to talk to it</summary>
-    <p>Tap the box, tap the microphone on your iPhone keyboard, say the move, then tap <b>Go</b>. You see what was heard before it's played; a move is played only if it matches exactly one legal move.</p>
+    <p>Tap the box, then the microphone on your iPhone keyboard, once. From then on just talk: each move is played when you finish saying it, with no need to tap Play, and the box keeps listening for the next one. If the keyboard's microphone stops after a long silence, tap it again. Say “I'm white” or “I'm black” to start a game on that side; your side, the Elo and the game in progress are remembered.</p>
+    <p>Without a tap, a move is played only if you name the piece (“pawn e4”) or say “castle”, so talk around you isn't taken for a move; what was heard is shown under the box. Any move is played only if it matches exactly one legal move.</p>
+    <p>For no tapping at all: iPhone Settings › Accessibility › Voice Control. It listens all the time and types what you say into the box while it's selected.</p>
     <dl>
       <dt>knight f3 · pawn e4</dt><dd>plays the move</dd>
       <dt>bishop takes c6</dt><dd>capture (“takes” is needed for pawns)</dd>
@@ -126,7 +130,7 @@ a{color:inherit}
       <dt>pawn e8 queen</dt><dd>promotion</dd>
       <dt>Nf3 · exd5 · O-O · g1f3</dt><dd>typed notation works too</dd>
       <dt>new game</dt><dd>starts over</dd>
-      <dt>color white · color black</dt><dd>new game on that side</dd>
+      <dt>I'm white · I'm black</dt><dd>new game on that side (“color black”, “I'll play black”, “beyazım”, “siyahım” work too)</dd>
       <dt>elo 1500</dt><dd>your opponent's strength, 400 to 3190; "set elo to 1200" works too. Below 1320 (Stockfish's own lowest level) the level is approximate.</dd>
       <dt>time 2</dt><dd>seconds Stockfish thinks per move</dd>
       <dt>undo · repeat · board</dt><dd>take back, show the reply again, show the board</dd>
