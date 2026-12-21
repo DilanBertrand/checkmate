@@ -212,53 +212,112 @@ function parseCommand(ws) {
   return null;
 }
 
-// ------------------------------------------------------------------ Stockfish in a worker
+// ------------------------------------------------------------------ Stockfish
 const SF = "https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/";
-const engine = { worker: null, min: 1320, max: 3190, name: "" };
+const engine = { post: null, min: 1320, max: 3190, name: "", problems: [] };
 let pending = null, chain = Promise.resolve(), engineReady;
+let lineHandler = () => {};
+const feed = line => lineHandler(String(line));
 
-// The engine script reads where its .wasm is from the worker URL's #hash.
-function engineWorker(script, wasm) {
-  const src = `self.addEventListener("unhandledrejection", e => postMessage("startup error: " + (e.reason?.message || e.reason)));
-importScripts(${JSON.stringify(SF + script)});`;
-  const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
-  return new Worker(wasm ? `${url}#${encodeURIComponent(SF + wasm)}` : url);
+function onEngineLine(line) {
+  if (pending && line.startsWith(pending.kind)) { const p = pending; pending = null; p.resolve(line); }
 }
 
-function bootEngine(script, wasm, name, wait) {
+// Send "uci" and wait for "uciok", noting the Elo range the engine allows.
+function handshake(post, wait) {
   return new Promise((resolve, reject) => {
-    let w;
-    try { w = engineWorker(script, wasm); } catch (e) { reject(e); return; }
-    const fail = e => { clearTimeout(timer); w.terminate(); reject(e); };
-    const timer = setTimeout(() => fail(new Error("timeout")), wait);
-    w.onerror = fail;
-    w.onmessage = e => {
-      const line = String(e.data);
-      if (/abort|failed|error|refused/i.test(line) && !line.startsWith("info")) return fail(new Error(line));
+    const timer = setTimeout(() => reject(new Error(`no answer within ${wait / 1000} s`)), wait);
+    lineHandler = line => {
       const m = line.match(/^option name UCI_Elo type spin default \d+ min (\d+) max (\d+)/);
       if (m) { engine.min = +m[1]; engine.max = +m[2]; }
-      if (line.startsWith("uciok")) {
-        clearTimeout(timer);
-        w.onerror = null;
-        w.onmessage = ev => {
-          const text = String(ev.data);
-          if (pending && text.startsWith(pending.kind)) { const p = pending; pending = null; p.resolve(text); }
-        };
-        engine.worker = w; engine.name = name;
-        send("setoption name UCI_LimitStrength value true");   // before any search is queued
-        send(`setoption name UCI_Elo value ${clampElo(state.elo)}`);
-        resolve();
-      }
+      if (line.startsWith("startup error")) { clearTimeout(timer); reject(new Error(line.slice(15))); }
+      if (line.startsWith("uciok")) { clearTimeout(timer); lineHandler = onEngineLine; resolve(); }
     };
-    w.postMessage("uci");
+    post("uci");
   });
 }
 
+// In a background thread, from engine.js (a file of this page).
+async function inWorker(wait) {
+  const w = new Worker(new URL("engine.js", import.meta.url));
+  w.onmessage = e => feed(e.data);
+  const crashed = new Promise((_, reject) => { w.onerror = e => reject(new Error(e.message || "the background thread stopped")); });
+  try {
+    await Promise.race([handshake(c => w.postMessage(c), wait), crashed]);
+  } catch (e) { w.terminate(); throw e; }
+  w.onerror = null;
+  engine.post = c => w.postMessage(c);
+}
+
+// In the page itself, with no background thread. Commands go in the way the engine's own
+// worker code sends them: a search or an option change waits until a search has ended.
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const el = document.createElement("script");
+    el.src = src;
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("couldn't download the engine"));
+    document.head.appendChild(el);
+  });
+}
+async function inPage(wait) {
+  const el = await loadScript(SF + "stockfish-19-asm.js");
+  if (typeof el._exports !== "function") throw new Error("the engine script gave no engine");
+  const M = { listener: feed };
+  await el._exports(M);
+  for (let i = 0; M._isReady && !M._isReady(); i++) {
+    if (i > 3000) throw new Error("the engine never got ready");
+    await new Promise(r => setTimeout(r, 10));
+  }
+  const waiting = [];
+  const exec = cmd => M.ccall("command", null, ["string"], [cmd], { async: /^go\b/.test(cmd) });
+  const drain = () => { while (waiting.length && !(M._isSearching && M._isSearching())) exec(waiting.shift()); };
+  M.onDoneSearching = () => setTimeout(drain, 1);
+  const post = cmd => {
+    cmd = cmd.trim();
+    if (/^go\b/.test(cmd)) setTimeout(() => { waiting.push(cmd); drain(); }, 60);   // let the screen update first
+    else if (/^(setoption|ucinewgame)/.test(cmd)) { waiting.push(cmd); drain(); }
+    else exec(cmd);
+  };
+  await handshake(post, wait);
+  engine.post = post;
+}
+
+// iPhones and iPads go straight to the in-page engine: background threads failed there.
+const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Macintosh/.test(navigator.userAgent));
+const forced = new URLSearchParams(location.search).get("engine");
+const WAYS = [
+  ["background", () => inWorker(45000)],
+  ["in page", () => inPage(90000)],
+];
+if (forced === "page" || (apple && forced !== "worker")) WAYS.reverse();
+
+async function bootAny() {
+  for (const [i, [name, way]] of WAYS.entries()) {
+    loading = `Starting Stockfish${i ? ` (try ${i + 1} of ${WAYS.length})` : ""}…`;
+    render();
+    try {
+      await way();
+      engine.name = `Stockfish 19 (${name})`;
+      $("engineNote").textContent = `${engine.name} runs on this phone. Your moves never leave it; only the engine itself is downloaded when the page opens.`;
+      send("setoption name UCI_LimitStrength value true");   // before any search is queued
+      send(`setoption name UCI_Elo value ${clampElo(state.elo)}`);
+      return;
+    } catch (e) {
+      engine.problems.push(`${name}: ${e?.message || e}`);
+    }
+  }
+  throw new Error("no engine");
+}
+
 function startEngine() {
-  engineReady = bootEngine("stockfish-19-lite-single.js", "stockfish-19-lite-single.wasm", "Stockfish 19 lite", 30000)
-    .catch(() => bootEngine("stockfish-19-asm.js", null, "Stockfish 19 (JavaScript build)", 90000))
+  engineReady = bootAny()
     .then(() => render())
-    .catch(() => { status("Stockfish couldn't start on this phone. Try reloading the page.", true); throw new Error("no engine"); });
+    .catch(() => {
+      status("Stockfish couldn't start on this phone. Reload to try again.", true);
+      $("words").textContent = "Details: " + engine.problems.join(" · ");
+      throw new Error("no engine");
+    });
   engineReady.catch(() => {});
 }
 
@@ -267,7 +326,7 @@ function queue(job) {
   chain = run.catch(() => {});
   return run;
 }
-function send(cmd) { engine.worker.postMessage(cmd); }
+function send(cmd) { engine.post(cmd); }
 function ask(kind, cmds) {
   return new Promise(resolve => { pending = { kind, resolve }; cmds.forEach(send); });
 }
@@ -284,7 +343,7 @@ const clampElo = e => Math.max(engine.min, Math.min(engine.max, Math.round(e)));
 let state = { color: "w", elo: 1500, think: 1, speak: false, moves: [] };
 let game = new Chess();
 let log = [];                  // one entry per move: {color, line, words, from, to}
-let thinking = false, searchToken = 0, boardShown = false;
+let thinking = false, searchToken = 0, boardShown = false, loading = "Loading Stockfish…";
 let tts = null, speechUnlocked = false;
 
 function numbered(m) {
@@ -452,7 +511,7 @@ function flash() { const r = $("reply"); r.classList.add("flash"); setTimeout(()
 
 function render(fresh = false) {
   const side = state.color === "w" ? "white" : "black";
-  if (engine.worker) status(`You're ${side} · Elo ${state.elo} · ${state.think} s`);
+  if (engine.post) status(`You're ${side} · Elo ${state.elo} · ${state.think} s`);
   const end = result();
   const reply = [...log].reverse().find(e => e.color !== state.color);
   const mine = [...log].reverse().find(e => e.color === state.color);
@@ -460,7 +519,7 @@ function render(fresh = false) {
   card.classList.toggle("thinking", thinking);
   card.classList.toggle("check", !!(reply && reply === log.at(-1) && reply.check));
   if (thinking) {
-    $("who").textContent = engine.worker ? "Stockfish is thinking…" : "Loading Stockfish…";
+    $("who").textContent = engine.post ? "Stockfish is thinking…" : loading;
     $("move").textContent = reply ? reply.line : "…";
     $("words").textContent = reply ? reply.words : "";
   } else if (end) {
@@ -474,7 +533,7 @@ function render(fresh = false) {
   } else {
     $("who").textContent = `You're ${side}`;
     $("move").textContent = "Your move";
-    $("words").textContent = engine.worker ? "Say your first move, e.g. “pawn e4”." : "Loading Stockfish…";
+    $("words").textContent = engine.post ? "Say your first move, e.g. “pawn e4”." : engine.problems.length && !loading ? "" : loading;
   }
   $("mine").textContent = mine ? `You: ${mine.line}` : "";
   if (fresh) flash();

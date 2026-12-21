@@ -10,11 +10,16 @@ nothing is sent anywhere, unless you choose to have the replies
 `phone/` holds a version that runs in a web page on the phone itself, with Stockfish
 running inside the page. iPhone web pages can't use the microphone directly, so you speak
 through the keyboard: tap the box, tap the microphone on the iPhone keyboard, say the move
-("knight f3"), then tap **Go**. You see what was heard before it's played, and it's played
+("knight f3"), then tap **Play**. You see what was heard before it's played, and it's played
 only if it matches exactly one legal move. The same commands work (`new game`,
 `color black`, `elo 1500`, `time 2`, `undo`, `repeat`, `board`), and Settings has the same
 choices plus "Speak replies" (off by default). It's kept as a private Claude artifact
 named "Voice chess coach"; open it from the Claude app.
+
+The page downloads Stockfish 19's JavaScript build and chess.js from jsDelivr when it
+opens. On an iPhone or iPad the engine runs in the page itself, so the screen pauses for
+the thinking time while it picks a move; elsewhere it runs in a background thread
+(`engine.js`). If it can't start, the page says why under "Your move".
 
 ## Install
 
