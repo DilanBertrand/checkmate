@@ -7,14 +7,18 @@ Say moves like "knight f3", "pawn e4", "bishop takes c6", "castle kingside".
 Say or type:  new game | color white | color black | elo 1500 | time 1.5 | undo | repeat
 Type only:    board | help | quit       (any move can also be typed: Nf3, exd5, O-O, g1f3)
 
-Speech recognition is offline (Vosk, limited to chess words). Speech output uses
-the OS voice: `say` on macOS, espeak-ng on Linux, SAPI (pyttsx3) on Windows.
+Speech recognition is offline (Vosk). Each turn it listens only for the moves that are
+legal right now plus the commands, and a move is played only when what was heard maps
+to exactly one legal move and no close runner-up hearing means something else;
+otherwise it asks you to repeat. Speech output uses the OS voice: `say` on macOS,
+espeak-ng on Linux, SAPI (pyttsx3) on Windows.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import itertools
 import json
 import os
@@ -43,7 +47,8 @@ MODEL_HOME = Path.home() / ".cache" / "vosk"
 
 DEFAULT_ELO = 1500
 DEFAULT_THINK = 1.0     # engine seconds per move
-MIN_CONFIDENCE = 0.6    # per-word recognizer confidence below this means "please repeat"
+ALTERNATIVES = 5        # how many hearings the recognizer reports per utterance
+CLOSE_CALL = 4.0        # a runner-up hearing this close to the best one that means something else -> repeat
 ECHO_GUARD = 0.35       # seconds the mic stays muted after the computer stops talking
 
 HELP = """\
@@ -355,6 +360,15 @@ def read_move(board: chess.Board, text: str, typed: bool) -> Reading:
     return Reading("move" if len(moves) == 1 else "ambiguous", moves)
 
 
+def strip_unknown(words: list[str]) -> list[str]:
+    """Drop unrecognized sounds before and after the words."""
+    while words and words[0] == "[unk]":
+        words = words[1:]
+    while words and words[-1] == "[unk]":
+        words = words[:-1]
+    return words
+
+
 def say_square(square: int) -> str:
     return chess.square_name(square).upper()
 
@@ -399,62 +413,73 @@ def board_text(board: chess.Board, orientation: bool) -> str:
 
 # --------------------------------------------------------------------------- recognizer vocabulary
 
-def grammar_phrases() -> list[str]:
-    """Example utterances. Vosk builds a small language model from them, so it only
-    hears chess words; anything else comes back as [unk]."""
-    pieces = ["king", "queen", "rook", "bishop", "knight", "pawn"]
-    letters = list("abcdefgh")
-    files = letters + NATO
-    out_ = []
-    for p in pieces:
-        for f in files:
-            for r in RANK_NAMES:
-                out_ += [f"{p} {f} {r}", f"{p} takes {f} {r}", f"{p} to {f} {r}"]
-            out_.append(f"{p} captures {f} four")
-    for p in ("knight", "rook", "queen", "bishop"):  # naming the starting square
-        for f1 in files:
-            out_ += [f"{p} {f1} {f2} three" for f2 in letters]
-            for r in RANK_NAMES:
-                out_ += [f"{p} {f1} {r} {f1} five", f"{p} {f1} {r} takes e four", f"{p} {r} {f1} three"]
-            out_.append(f"{p} from {f1} one to f three")
-    for i, f in enumerate(files):
-        for j in (i % 8 - 1, i % 8 + 1):
-            if 0 <= j < 8:
-                out_ += [f"pawn {f} takes {letters[j]} {r}" for r in RANK_NAMES]
-    for f in files:
-        for promo in ("queen", "rook", "bishop", "knight"):
-            out_ += [f"pawn {f} eight {promo}", f"pawn {f} one {promo}",
-                     f"pawn takes {f} eight {promo}", f"pawn {f} eight promotes to {promo}",
-                     f"pawn {f} one promote to {promo}", f"pawn {f} eight equals {promo}"]
-        for r in RANK_NAMES:
-            out_.append(f"queen {f} {r} check")
-    for verb in ("castle", "castles"):
-        out_ += [f"{verb} king side", f"{verb} queen side", f"{verb} short", f"{verb} long", verb]
-    out_ += ["king side castle", "queen side castle", "short castle", "long castle"]
-    out_ += ["new game", "color white", "color black", "colour white", "colour black",
-             "play white", "play black", "undo", "take back", "repeat", "say again"]
+def _square_words(square: int, nato: bool = False) -> str:
+    file = chess.square_file(square)
+    return f"{NATO[file] if nato else 'abcdefgh'[file]} {RANK_NAMES[chess.square_rank(square)]}"
+
+
+def move_phrases(board: chess.Board) -> list[str]:
+    """Ways to say each legal move. The recognizer builds a small language model from
+    these, so each turn it listens for the moves that are legal right now (plus the
+    commands) and everything else comes back as [unk]."""
+    phrases = []
+    for move in board.legal_moves:
+        if board.is_castling(move):
+            side = "king" if board.is_kingside_castling(move) else "queen"
+            length = "short" if side == "king" else "long"
+            phrases += [f"castle {side} side", f"castles {side} side", f"{side} side castle",
+                        f"castle {length}", f"castles {length}", "castle", "castles",
+                        f"king {_square_words(move.to_square)}"]
+            continue
+        piece = chess.piece_name(board.piece_type_at(move.from_square))
+        capture = board.is_capture(move)
+        endings = [""]
+        if move.promotion:
+            new = chess.piece_name(move.promotion)
+            endings += [f" {new}", f" promote to {new}", f" promotes to {new}", f" equals {new}"]
+        if board.gives_check(move):
+            endings += [e + " check" for e in endings]
+        for nato in (False, True):
+            to, start = _square_words(move.to_square, nato), _square_words(move.from_square, nato)
+            heads = [piece, f"{piece} {start}", f"{piece} {start.split()[0]}", f"{piece} from {start}"]
+            for head in heads:
+                if not capture:
+                    links = ["", " to"]
+                elif piece == "pawn" and head == piece:
+                    links = [" takes", " captures"]
+                else:
+                    links = ["", " takes", " captures"]
+                phrases += [f"{head}{link} {to}{end}" for link in links for end in endings]
+    return phrases
+
+
+@functools.lru_cache(maxsize=None)
+def command_phrases() -> tuple[str, ...]:
+    phrases = ["new game", "color white", "color black", "play white", "play black",
+               "undo", "take back", "repeat", "say again"]
     for elo in range(1300, 3250, 50):
         hundreds, rest = divmod(elo, 100)
-        thousands, rem_h = divmod(elo, 1000)
-        names = [_num_words(hundreds) + " hundred" + (" " + _num_words(rest) if rest else ""),
-                 _num_words(thousands) + " thousand" + (" " + _num_words(rem_h // 100) + " hundred" if rem_h >= 100 else "")
-                 + (" " + _num_words(rest) if rest else ""),
+        thousands, rest_of_thousand = divmod(elo, 1000)
+        tail = " " + _num_words(rest) if rest else ""
+        names = [_num_words(hundreds) + " hundred" + tail,
+                 _num_words(thousands) + " thousand"
+                 + (" " + _num_words(rest_of_thousand // 100) + " hundred" if rest_of_thousand >= 100 else "")
+                 + tail,
                  " ".join(_num_words(int(d)) for d in str(elo))]
         if rest:
-            names.append(_num_words(hundreds) + " " + _num_words(rest))
-        out_ += [f"elo {n}" for n in names]
-    for t in ("one", "two", "three", "four", "five", "ten", "zero point five", "one point five",
-              "two point five", "zero point two"):
-        out_ += [f"time {t}", f"time {t} seconds"]
-    return out_
+            names.append(_num_words(hundreds) + tail)
+        phrases += [f"elo {n}" for n in names]
+    for seconds in ("one", "two", "three", "four", "five", "ten", "zero point five", "one point five",
+                    "two point five", "zero point two"):
+        phrases += [f"time {seconds}", f"time {seconds} seconds"]
+    return tuple(phrases)
 
 
 def _num_words(n: int) -> str:
     small = list(SMALL_NUMBERS)[:20]
     if n < 20:
         return small[n]
-    tens = list(TENS)[n // 10 - 2]
-    return tens + (" " + small[n % 10] if n % 10 else "")
+    return list(TENS)[n // 10 - 2] + (" " + small[n % 10] if n % 10 else "")
 
 
 # --------------------------------------------------------------------------- speech out
@@ -541,23 +566,29 @@ def find_model(explicit: str | None) -> Path:
     part = MODEL_HOME / (MODEL_NAME + ".zip.part")
     with requests.get(MODEL_URL, stream=True, timeout=30) as reply:
         reply.raise_for_status()
-        total, done = int(reply.headers.get("content-length", 0)), 0
+        total, done, shown = int(reply.headers.get("content-length", 0)), 0, -1
         with open(part, "wb") as f:
             for chunk in reply.iter_content(1 << 16):
                 f.write(chunk)
                 done += len(chunk)
-                if total:
-                    print(f"\rDownloading speech model (first run only): {done * 100 // total}%",
-                          end="", flush=True)
+                if total and done * 20 // total != shown:
+                    shown = done * 20 // total
+                    print(f"\rDownloading speech model (first run only): {shown * 5}%", end="", flush=True)
     print(flush=True)
+    unpacked = MODEL_HOME / (MODEL_NAME + ".unpacking")
+    shutil.rmtree(unpacked, ignore_errors=True)
     with zipfile.ZipFile(part) as z:
-        z.extractall(MODEL_HOME)
+        z.extractall(unpacked)
+    shutil.rmtree(MODEL_HOME / MODEL_NAME, ignore_errors=True)
+    (unpacked / MODEL_NAME).rename(MODEL_HOME / MODEL_NAME)
+    shutil.rmtree(unpacked, ignore_errors=True)
     part.unlink()
     return MODEL_HOME / MODEL_NAME
 
 
 class Listener:
-    """Continuously turns microphone audio into text events on `events`."""
+    """Continuously turns microphone audio into ("voice", hearings, time) events.
+    `hearings` is the recognizer's best guesses, best first, as (text, score)."""
 
     def __init__(self, model_dir: Path, events: queue.Queue, device=None):
         import vosk
@@ -565,23 +596,34 @@ class Listener:
         with quiet_stderr():
             import sounddevice as sd
             info = sd.query_devices(device, "input")
+        self.vosk = vosk
         self.rate = int(info["default_samplerate"])
-        model = vosk.Model(str(model_dir))
-        known = lambda w: model.vosk_model_find_word(w) >= 0  # noqa: E731
-        phrases = sorted({" ".join(w for w in p.split() if known(w)) for p in grammar_phrases()} - {""})
-        self.recognizer = vosk.KaldiRecognizer(model, self.rate, json.dumps(phrases + ["[unk]"]))
-        self.recognizer.SetWords(True)
+        self.model = vosk.Model(str(model_dir))
+        self.known: dict[str, bool] = {}
+        self.recognizer = None
         self.events = events
         self.audio: queue.Queue[bytes] = queue.Queue()
         self.muted = threading.Event()
         self.reset = threading.Event()
-        self.since = time.monotonic()   # results from audio before this time are stale
+        self.lock = threading.Lock()
+        self.vocabulary: str | None = None  # waiting to be picked up by the recognizer thread
+        self.since = time.monotonic()       # results from audio before this time are stale
+        self.listen_for(command_phrases())
+        threading.Thread(target=self._recognize, daemon=True).start()
         with quiet_stderr():
             self.stream = sd.RawInputStream(samplerate=self.rate, blocksize=self.rate // 10,
                                             device=device, dtype="int16", channels=1,
                                             callback=self._on_audio)
             self.stream.start()
-        threading.Thread(target=self._recognize, daemon=True).start()
+
+    def listen_for(self, phrases) -> None:
+        """Set what the recognizer can hear (it changes every turn)."""
+        for word in {w for p in phrases for w in p.split()} - self.known.keys():
+            self.known[word] = self.model.vosk_model_find_word(word) >= 0
+        cleaned = {" ".join(w for w in p.split() if self.known[w]) for p in phrases} - {""}
+        with self.lock:
+            self.vocabulary = json.dumps(sorted(cleaned) + ["[unk]"])
+        self.reset.set()
 
     def _on_audio(self, data, frames, time_info, status) -> None:
         if not self.muted.is_set():
@@ -592,11 +634,19 @@ class Listener:
             chunk = self.audio.get()
             if self.reset.is_set():
                 self.reset.clear()
-                self.recognizer.Reset()
-            if self.recognizer.AcceptWaveform(chunk):
+                with self.lock:
+                    vocabulary, self.vocabulary = self.vocabulary, None
+                if vocabulary:
+                    self.recognizer = self.vosk.KaldiRecognizer(self.model, self.rate, vocabulary)
+                    self.recognizer.SetMaxAlternatives(ALTERNATIVES)
+                elif self.recognizer:
+                    self.recognizer.Reset()
+            if self.recognizer and self.recognizer.AcceptWaveform(chunk):
                 result = json.loads(self.recognizer.Result())
-                if result.get("text"):
-                    self.events.put(("voice", result["text"], result.get("result", []), time.monotonic()))
+                hearings = [(a.get("text", ""), a.get("confidence", 0.0))
+                            for a in result.get("alternatives", [result])]
+                if hearings and hearings[0][0]:
+                    self.events.put(("voice", hearings, time.monotonic()))
 
     def mute(self) -> None:
         self.muted.set()
@@ -723,6 +773,7 @@ class Coach:
         self.last_reply: tuple[str, str] | None = None
         self.quit = False
         self._paused = 0
+        self._voice_key = None
 
     # ---- mic / voice
     @contextlib.contextmanager
@@ -736,6 +787,7 @@ class Coach:
         finally:
             self._paused -= 1
             if self.listener and self._paused == 0:
+                self.sync_voice()
                 self.listener.unmute()
 
     def say(self, text: str) -> None:
@@ -842,36 +894,68 @@ class Coach:
             self.tell(f"Not a legal move: {text}" + (". Please repeat." if voice else ""),
                       f"{text} is not legal. Please repeat.", voice)
         elif reading.status == "need piece":
-            self.tell(f"Say the piece too, like 'pawn {text}'.", f"Say the piece too, like pawn {text}.", voice)
+            self.tell("Say the piece too, e.g. 'pawn e4' or 'knight f3'.", "Say the piece too.", voice)
         elif voice:
             self.tell("Didn't catch that. Please repeat.", "Please repeat the move.", voice)
         else:
             out(f"Didn't understand '{text}'. Type 'help' for examples.")
 
-    def handle_voice(self, text: str, words: list[dict]) -> None:
-        heard = text.split()
-        clean = "[unk]" not in heard
-        while heard and heard[0] == "[unk]":
-            heard.pop(0)
-        while heard and heard[-1] == "[unk]":
-            heard.pop()
+    def handle_voice(self, hearings: list[tuple[str, float]]) -> None:
+        text, score = hearings[0]
+        heard = strip_unknown(text.split())
         if not heard or not self.sounds_like_chess(heard):
             return  # background talk or noise: ignore
-        confident = all(w.get("conf", 1.0) >= MIN_CONFIDENCE for w in words if w.get("word") != "[unk]")
         command = parse_command(heard)
-        # Moves may have an unrecognized sound before or after them ("um, knight f3").
+        # A move may have an unrecognized sound before or after it ("um, knight f3").
         # Commands change the game without a legality check, so they must be heard cleanly.
-        if "[unk]" in heard or not confident or (command and not clean):
+        if "[unk]" in heard or (command and "[unk]" in text.split()):
             self.tell("Didn't catch that. Please repeat.", "Please repeat.", voice=True)
             return
         if command and command[0] in ("board", "help", "quit"):
             return  # typed only
+        # Never guess: if a nearly-as-likely hearing means a different move or command, ask.
+        meaning = self.meaning(heard)
+        for other, other_score in hearings[1:]:
+            if score - other_score > CLOSE_CALL:
+                break
+            alternative = self.meaning(strip_unknown(other.split()))
+            if meaning and alternative and alternative != meaning:
+                self.tell(f"Not sure: '{' '.join(heard)}' or '{' '.join(strip_unknown(other.split()))}'? "
+                          "Please repeat.", "Please repeat.", voice=True)
+                return
         self.handle(" ".join(heard), voice=True)
+
+    def meaning(self, words: list[str]):
+        """What a hearing would do: a command, a single legal move, or None."""
+        if not words or "[unk]" in words:
+            return None
+        command = parse_command(words)
+        if command:
+            return command if command[1] is not None or command[0] not in ("elo", "time") else None
+        reading = read_move(self.board, " ".join(words), typed=False)
+        return reading.moves[0] if reading.status == "move" else None
+
+    def voice_phrases(self) -> list[str]:
+        # Lone piece words let an illegal move be heard as itself ("not legal")
+        # instead of being bent into something else.
+        phrases = list(command_phrases()) + ["king", "queen", "rook", "bishop", "knight", "pawn",
+                                              "takes", "castle"]
+        if self.board.turn == self.user_color and not self.result():
+            phrases += move_phrases(self.board)
+        return phrases
+
+    def sync_voice(self) -> None:
+        """Point the recognizer at the moves that are legal in the current position."""
+        key = (self.board.fen(), self.user_color)
+        if self.listener and key != self._voice_key:
+            self._voice_key = key
+            self.listener.listen_for(self.voice_phrases())
 
     @staticmethod
     def sounds_like_chess(heard: list[str]) -> bool:
-        if parse_command(heard):
-            return True
+        command = parse_command(heard)
+        if command:
+            return command[1] is not None or command[0] not in ("elo", "time")  # "hello" ~ "elo"
         if any(w in PIECES or w in CAPTURE or w in CASTLE or w in NATO for w in heard):
             return True
         return any(a in FILES and b in RANKS for a, b in zip(heard, heard[1:]))
@@ -976,9 +1060,8 @@ def main() -> None:
         with quiet_stderr():
             import sounddevice as sd
             devices = sd.query_devices()
-        for i, d in enumerate(devices):
-            if d["max_input_channels"] > 0:
-                out(f"{i}: {d['name']}")
+        mics = [f"{i}: {d['name']}" for i, d in enumerate(devices) if d["max_input_channels"] > 0]
+        out("\n".join(mics) if mics else "No microphones found.")
         return
 
     path = args.stockfish or find_stockfish(config.get("stockfish"))
@@ -1013,6 +1096,7 @@ def main() -> None:
         f"{how} your moves; type 'help' for commands.")
     try:
         coach.new_game(announce=False)
+        coach.sync_voice()
         while not coach.quit:
             try:
                 event = events.get(timeout=0.25)
@@ -1021,10 +1105,11 @@ def main() -> None:
             if event[0] == "typed":
                 coach.handle(event[1], voice=False)
             elif event[0] == "voice":
-                if coach.listener and event[3] >= coach.listener.since:
-                    coach.handle_voice(event[1], event[2])
+                if coach.listener and event[2] >= coach.listener.since:
+                    coach.handle_voice(event[1])
             elif event[0] == "eof" and not coach.listener:
                 break
+            coach.sync_voice()
     except KeyboardInterrupt:
         out()
     finally:
