@@ -15,8 +15,10 @@ export const TOOL = {
     "chose another). The moves are checked for legality, Stockfish picks the user's move at that Elo, and it is shown " +
     "on the user's iPhone Dynamic Island. Call it whenever it's the user's turn: at the start when they're white, and " +
     "after each move of the opponent's that they tell you. If they give only the opponent's move, they played your " +
-    "last suggestion. Never say the suggested move out loud: the user reads it on the Dynamic Island. Reply with one " +
-    "word, \"Sent\", unless the result says there's a problem.",
+    "last suggestion. Never say the suggested move out loud: the user reads it on the Dynamic Island. The island only changes " +
+    "when you call this tool, so call it again after EVERY opponent move, with the whole game each time, even if " +
+    "the position seems obvious. Never say \"Sent\" unless you called the tool in this very turn and it succeeded. Reply " +
+    "with one word, \"Sent\", unless the result says there's a problem.",
   inputSchema: {
     type: "object",
     properties: {
@@ -99,7 +101,10 @@ export async function suggest({ moves, side, elo = 1500 }, key, { island = show,
     accent_color: after.isCheckmate() ? "green" : after.inCheck() ? "orange" : "blue",
     progress: mine + theirs ? Math.round((mine / (mine + theirs)) * 1000) / 1000 : 0.5,
   };
-  const track = `(For your tracking only, don't say it: the suggestion was ${m.san}. If the user next gives only the opponent's reply, they played ${m.san}.)`;
+  const sofar = game.history();
+  const track = `(For your tracking only, don't say it. The game so far is ${sofar.length ? JSON.stringify(sofar) : "empty"}; the suggestion was ${m.san}. ` +
+    `The Dynamic Island changes ONLY when you call this tool again, so after the opponent's next move, call it with ` +
+    `${sofar.length ? "those moves, then " : ""}${m.san} (unless the user says they played something else), then the opponent's reply.)`;
   if (!key) return reply(`Suggested ${m.san} (${spelled(m)}), but this connector's address has no PushWard key, so it couldn't go to the Dynamic Island. Tell the user the move.`, true);
   const problem = await island(key, content);
   if (problem) return reply(`Couldn't show it on the Dynamic Island: ${problem}. The suggestion is ${m.san} (${spelled(m)}); tell the user the move.`, true);
