@@ -2,7 +2,8 @@
 
 Play your own Stockfish by voice. Say "knight f3"; it prints `1. Nf3`, thinks for about a
 second, then says and prints its reply (`1... Nf6`). Everything runs on your computer;
-nothing is sent anywhere.
+nothing is sent anywhere, unless you choose to have the replies
+[shown on your iPhone's Dynamic Island](#replies-on-your-dynamic-island) instead of spoken.
 
 ## Install
 
@@ -42,7 +43,7 @@ python voice_chess_coach.py
 | `elo 1500`                       | opponent strength (Stockfish allows 1320 to 3190) |
 | `time 2`                         | engine thinking time per move, in seconds (default 1) |
 | `undo`                           | takes back your last move and the reply |
-| `repeat`                         | says the last reply again |
+| `repeat`                         | says the last reply again (or re-sends it to the Dynamic Island) |
 
 Type only: `board` (prints the board), `help`, `quit`. Typed moves can also be notation:
 `Nf3`, `exd5`, `O-O`, `e8=Q`, or `g1f3`.
@@ -50,10 +51,48 @@ Type only: `board` (prints the board), `help`, `quit`. Typed moves can also be n
 Files that sound alike (b, d, e, g) can be said as **alpha bravo charlie delta echo foxtrot
 golf hotel**: "pawn echo four".
 
-Elo, thinking time, side and the Stockfish path are saved in `~/.voice_chess_coach.json`.
-Command-line options for a single run: `--elo`, `--time`, `--color`, `--stockfish`,
-`--model`, `--mic` and `--list-mics`, `--no-mic` (typing only), `--no-voice` (no speech).
+Elo, thinking time, side, the Stockfish path and the Dynamic Island settings are saved in
+`~/.voice_chess_coach.json` (readable only by you). Command-line options: `--elo`, `--time`,
+`--color`, `--stockfish`, `--model`, `--mic` and `--list-mics`, `--no-mic` (typing only),
+`--no-voice` (no speech at all), `--island` / `--no-island` and `--island-sound` (see below).
 See `--help` for details.
+
+## Replies on your Dynamic Island
+
+With `--island`, Stockfish's reply pops up on your iPhone's Dynamic Island (and Lock Screen)
+instead of being spoken. The terminal still prints it. Short prompts such as "please repeat"
+are still spoken when you're talking to it; add `--no-voice` for complete silence.
+
+1. Install **PushWard** from the App Store on an iPhone with iOS 26 or newer. It turns web
+   requests into Live Activities.
+2. In PushWard, open Settings and copy your integration key (it starts with `hlk_`).
+3. Run `python voice_chess_coach.py --island`. Paste the key when asked (the input is hidden).
+   It's saved in `~/.voice_chess_coach.json`, so you won't be asked again, and `--island`
+   stays on until you run with `--no-island`. If you'd rather not save the key, set the
+   `PUSHWARD_TOKEN` environment variable instead.
+
+What the phone shows:
+
+- **Compact island:** the move (`Nf6`; long ones are shortened to 4 characters, such as
+  `Qxe7+` to `Qxe7`). The headline is the full move (`12... Nxf6+`), with the move in words
+  underneath, e.g. "Knight takes F6, check · material +1".
+- **The bar and percentage** are your share of the material on the board: 50% means even,
+  and above 50% means you're ahead. The accent turns red when Stockfish gives check.
+- **At the end of the game** it shows the result (`Won`, `Lost`, `Draw`). Quitting ends the
+  Live Activity; it fades from the Lock Screen after 15 minutes.
+
+Each update plays an alert so the island pops open. Pick the sound with
+`--island-sound chime` (also `ding`, `bell`, `alert`, ...), or use `--island-sound none` to
+update it without an alert.
+
+Good to know:
+
+- Stockfish's replies go through PushWard's servers to reach your phone. Your voice and
+  the rest of the program stay on your computer.
+- PushWard's free plan includes 250 Live Activity updates a month. That's one per
+  Stockfish reply, so about 5 or 6 full games. If the limit is
+  reached or the phone can't be reached, the terminal says so once and the game carries on.
+- An undo quietly puts back the reply that's now on the board, which uses one update.
 
 ## How it avoids guessing
 
@@ -79,3 +118,7 @@ See `--help` for details.
   the script (or anywhere, then pass `--model FOLDER`).
 - **Wrong Stockfish path saved.** Run once with `--stockfish /path/to/stockfish`; the new
   path is remembered.
+- **"PushWard rejected the integration key".** The saved key is forgotten; run with `--island`
+  again and paste the current key from PushWard's Settings.
+- **Nothing appears on the iPhone.** Check that Live Activities are allowed for PushWard
+  (Settings > PushWard) and that the app was opened at least once after installing.

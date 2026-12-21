@@ -12,6 +12,9 @@ legal right now plus the commands, and a move is played only when what was heard
 to exactly one legal move and no close runner-up hearing means something else;
 otherwise it asks you to repeat. Speech output uses the OS voice: `say` on macOS,
 espeak-ng on Linux, SAPI (pyttsx3) on Windows.
+
+With --island, Stockfish's replies pop up on your iPhone's Dynamic Island (a Live
+Activity sent through the PushWard app) instead of being spoken.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import getpass
 import itertools
 import json
 import os
@@ -29,6 +33,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -50,6 +56,10 @@ DEFAULT_THINK = 1.0     # engine seconds per move
 ALTERNATIVES = 5        # how many hearings the recognizer reports per utterance
 CLOSE_CALL = 4.0        # a runner-up hearing this close to the best one that means something else -> repeat
 ECHO_GUARD = 0.35       # seconds the mic stays muted after the computer stops talking
+
+PUSHWARD_URL = os.environ.get("PUSHWARD_URL", "https://api.pushward.app")
+ISLAND_SLUG = "voice-chess-coach"   # the one Live Activity this script updates
+ISLAND_SOUNDS = ["default", "chime", "alert", "success", "warning", "bell", "ding", "buzz", "notification", "none"]
 
 HELP = """\
 Moves     say or type: knight f3 | pawn e4 | bishop takes c6 | castle kingside
@@ -527,6 +537,187 @@ class Speaker:
             pass
 
 
+# --------------------------------------------------------------------------- Dynamic Island
+
+PIECE_VALUES = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
+
+
+def material(board: chess.Board, color: bool) -> int:
+    return sum(len(board.pieces(piece, color)) * value for piece, value in PIECE_VALUES.items())
+
+
+def compact_san(san: str) -> str:
+    """A move in at most 4 characters, for the Dynamic Island's small left ear."""
+    text = san
+    for drop in "+#x=":
+        if len(text) <= 4:
+            return text
+        text = text.replace(drop, "")
+    if len(text) <= 4:
+        return text
+    if text.startswith("O-O-O"):
+        return "OOO"
+    piece = text[0] if text[0] in "NBRQK" else ""
+    return piece + re.findall(r"[a-h][1-8]", text)[-1]
+
+
+class Island:
+    """Shows Stockfish's replies on the iPhone's Dynamic Island and Lock Screen.
+
+    PushWard (an iOS app) turns HTTP requests into a Live Activity. Requests are sent
+    from a background thread so a slow network never holds up the game.
+    """
+
+    def __init__(self, token: str, sound: str):
+        self.token = token
+        self.sound = None if sound == "none" else sound
+        self.jobs: queue.Queue = queue.Queue()
+        self.last_content: dict | None = None
+        self.live = False            # an ongoing Live Activity is on the phone
+        self.problem: str | None = None
+        self.thread = threading.Thread(target=self._send_loop, daemon=True)
+
+    # ---- HTTP
+    def _call(self, method: str, path: str, body: dict | None = None) -> tuple[int, str]:
+        url = PUSHWARD_URL.rstrip("/") + path
+        headers = {"Authorization": f"Bearer {self.token}", "User-Agent": "voice-chess-coach"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/merge-patch+json" if method == "PATCH" else "application/json"
+        try:
+            import requests  # comes with vosk; has its own certificates, which macOS Pythons may lack
+        except ImportError:
+            requests = None
+        if requests is not None:
+            reply = requests.request(method, url, data=data, headers=headers, timeout=10)
+            return reply.status_code, reply.text
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=10) as reply:
+                return reply.status, reply.read().decode(errors="replace")
+        except urllib.error.HTTPError as error:
+            return error.code, error.read().decode(errors="replace")
+
+    @staticmethod
+    def _explain(status: int, text: str) -> str:
+        detail = None
+        with contextlib.suppress(ValueError, AttributeError):
+            data = json.loads(text)
+            detail = data.get("error") or data.get("message") or data.get("detail")
+            if isinstance(detail, dict):
+                detail = detail.get("message")
+        detail = f" ({str(detail)[:150]})" if detail else ""
+        if status in (401, 403):
+            return f"PushWard rejected the integration key{detail}"
+        if status == 409:
+            return f"PushWard limit reached{detail}"
+        return f"PushWard answered {status}{detail}"
+
+    def _create(self) -> tuple[int, str]:
+        # Idempotent; the activity starts out ended. A finished game stays on the Lock Screen 15 min.
+        return self._call("POST", "/activities", {"slug": ISLAND_SLUG, "name": "Chess", "dismissal_ttl": 900})
+
+    def connect(self) -> str | None:
+        """Check the key and create the Live Activity. Returns a problem, or None."""
+        try:
+            status, text = self._create()
+        except OSError as error:
+            return f"couldn't reach PushWard ({error})"
+        if status >= 300:
+            return self._explain(status, text)
+        self.thread.start()
+        return None
+
+    def _send_loop(self) -> None:
+        while True:
+            body = self.jobs.get()
+            if body is None:
+                return
+            path = f"/activities/{ISLAND_SLUG}"
+            try:
+                status, text = self._call("PATCH", path, body)
+                if status == 404:  # deleted in the app meanwhile: make it again
+                    self._create()
+                    status, text = self._call("PATCH", path, body)
+                problem = None if status < 300 else self._explain(status, text)
+            except OSError as error:
+                problem = f"couldn't reach PushWard ({type(error).__name__})"
+            if problem and problem != self.problem:
+                out(f"(Dynamic Island: {problem})")
+            elif self.problem and not problem:
+                out("(Dynamic Island: working again)")
+            self.problem = problem
+
+    # ---- what the game calls
+    def show(self, headline: str, detail: str, compact: str, board: chess.Board, user_color: bool,
+             icon: str, urgent: bool = False, alert: bool = True) -> None:
+        """Update the Live Activity; with an alert it pops open on the Dynamic Island."""
+        mine, theirs = material(board, user_color), material(board, not user_color)
+        balance = mine - theirs
+        self.last_content = {
+            "template": "generic",
+            "progress": round(mine / (mine + theirs), 3) if mine + theirs else 0.5,  # your share of the material
+            "state": headline,
+            "subtitle": f"{detail} · material {'even' if balance == 0 else f'{balance:+d}'}",
+            "icon": icon,
+            "compact_label": compact[:4],
+            "accent_color": "red" if urgent else "blue",
+        }
+        self.repeat(alert)
+
+    def repeat(self, alert: bool = True) -> None:
+        if self.last_content:
+            body = {"state": "ongoing", "content": self.last_content}
+            if alert and self.sound:
+                body["sound"] = self.sound
+            self.jobs.put(body)
+            self.live = True
+
+    def close(self, wait: float = 3.0) -> None:
+        """End the Live Activity (it fades from the Lock Screen) and send what's queued."""
+        if not self.thread.is_alive():
+            return
+        if self.live and self.last_content:
+            self.jobs.put({"state": "ended", "content": self.last_content})
+        self.jobs.put(None)
+        self.thread.join(wait)
+
+
+def ask_pushward_key() -> str | None:
+    out("To show replies on your Dynamic Island, install PushWard on your iPhone (iOS 26+), "
+        "open it and copy the integration key from Settings.")
+    try:
+        key = getpass.getpass("PushWard integration key (typing is hidden; Enter to skip): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        out()
+        return None
+    return key or None
+
+
+def start_island(args, config: dict) -> Island | None:
+    """Turn on Dynamic Island replies, or explain why not and fall back to speaking them."""
+    from_env = os.environ.get("PUSHWARD_TOKEN", "").strip()
+    token = from_env or config.get("pushward_token")
+    asked = not token
+    if asked:
+        token = ask_pushward_key()
+        if not token:
+            out("No PushWard key; replies will be spoken.")
+            return None
+    island = Island(token, args.island_sound)
+    problem = island.connect()
+    if problem:
+        out(f"Dynamic Island is off: {problem}. Replies will be spoken.")
+        if problem.startswith("PushWard rejected") and not from_env and config.pop("pushward_token", None):
+            save_config(config)  # ask again next time
+        return None
+    if asked:
+        config["pushward_token"] = token
+        save_config(config)
+    return island
+
+
 # --------------------------------------------------------------------------- speech in
 
 @contextlib.contextmanager
@@ -758,7 +949,11 @@ def load_config() -> dict:
 
 def save_config(config: dict) -> None:
     with contextlib.suppress(OSError):
-        CONFIG_PATH.write_text(json.dumps(config, indent=2))
+        # Readable by you only: it may hold your PushWard key.
+        fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(config, indent=2))
+        os.chmod(CONFIG_PATH, 0o600)
 
 
 class Coach:
@@ -767,6 +962,7 @@ class Coach:
         self.speaker = speaker
         self.config = config
         self.listener: Listener | None = None
+        self.island: Island | None = None
         self.user_color = color
         self.board = chess.Board()
         self.game = object()
@@ -818,15 +1014,31 @@ class Coach:
             self.board.push(move)
             self.last_reply = (line, words)
             out(line)
-            self.speaker.speak(words)
-            self.announce_result()
+            message = self.result()
+            if message:
+                out(message)
+            if self.island:  # shown on the phone instead of spoken
+                self.show_reply()
+            else:
+                self.speaker.speak(words)
+                if message:
+                    self.speaker.speak(message)
 
     def play(self, move: chess.Move) -> None:
         with self.mic_off():
-            out(numbered_san(self.board, move))
+            line = numbered_san(self.board, move)
+            out(line)
             self.board.push(move)
-            if not self.announce_result():
+            message = self.result()
+            if not message:
                 self.engine_turn()
+                return
+            out(message)
+            if self.island:
+                self.island.show(message, f"You played {line}", self.result_label(), self.board,
+                                 self.user_color, "flag.checkered", urgent=True)
+            else:
+                self.speaker.speak(message)
 
     def result(self) -> str | None:
         outcome = self.board.outcome()
@@ -844,12 +1056,30 @@ class Coach:
             return "Draw by the 50-move rule."
         return None
 
-    def announce_result(self) -> bool:
+    def show_reply(self, alert: bool = True) -> None:
+        """Put Stockfish's latest reply, or the result it led to, on the Dynamic Island."""
+        board = self.board
+        if not self.island or not board.move_stack or board.turn != self.user_color:
+            return
+        move = board.pop()
+        line, words = numbered_san(board, move), move_words(board, move)
+        san, piece = board.san(move), chess.piece_name(board.piece_type_at(move.from_square))
+        board.push(move)
+        spelled = words[0].upper() + words[1:]
         message = self.result()
         if message:
-            out(message)
-            self.speaker.speak(message)
-        return message is not None
+            self.island.show(message, f"{line} {spelled}", self.result_label(), board, self.user_color,
+                             "flag.checkered", urgent=True, alert=alert)
+        else:
+            self.island.show(line, spelled, compact_san(san), board, self.user_color,
+                             f"mdi:chess-{piece}", urgent=board.is_check(), alert=alert)
+
+    def result_label(self) -> str:
+        """The result in at most 4 characters, for the Dynamic Island."""
+        outcome = self.board.outcome(claim_draw=True)
+        if outcome and outcome.winner is not None:
+            return "Won" if outcome.winner == self.user_color else "Lost"
+        return "Draw"
 
     def undo(self, voice: bool) -> None:
         own_moves = len(self.board.move_stack) - (0 if self.user_color == chess.WHITE else 1)
@@ -861,6 +1091,8 @@ class Coach:
             self.board.pop()
             popped += 1
         self.last_reply = None
+        if self.island and self.island.live:
+            self.show_reply(alert=False)  # quietly put back the reply that's now on the board
         self.tell("Taken back. Your move.", "Taken back.", voice)
 
     # ---- input
@@ -991,7 +1223,10 @@ class Coach:
         elif name == "repeat":
             if self.last_reply:
                 out(self.last_reply[0])
-                self.say(self.last_reply[1])
+                if self.island:
+                    self.island.repeat()
+                else:
+                    self.say(self.last_reply[1])
             else:
                 self.tell("No reply to repeat yet.", "Nothing to repeat.", voice)
         elif name == "board":
@@ -1053,7 +1288,13 @@ def main() -> None:
     parser.add_argument("--mic", help="microphone number or name (see --list-mics)")
     parser.add_argument("--list-mics", action="store_true", help="list microphones and exit")
     parser.add_argument("--no-mic", action="store_true", help="type moves only")
-    parser.add_argument("--no-voice", action="store_true", help="don't speak replies")
+    parser.add_argument("--no-voice", action="store_true", help="don't speak at all")
+    parser.add_argument("--island", action="store_true",
+                        help="show Stockfish's replies on your iPhone's Dynamic Island instead of "
+                             "speaking them (needs the PushWard app; remembered)")
+    parser.add_argument("--no-island", action="store_true", help="speak replies again (remembered)")
+    parser.add_argument("--island-sound", choices=ISLAND_SOUNDS, default=config.get("island_sound", "default"),
+                        help="alert sound that pops the Dynamic Island open; 'none' updates it quietly")
     args = parser.parse_args()
 
     if args.list_mics:
@@ -1083,16 +1324,24 @@ def main() -> None:
         config["stockfish"] = path
         save_config(config)
 
+    island = False if args.no_island else True if args.island else config.get("island", False)
+    if (island, args.island_sound) != (config.get("island", False), config.get("island_sound", "default")):
+        config.update(island=island, island_sound=args.island_sound)
+        save_config(config)
+
     events: queue.Queue = queue.Queue()
     coach = Coach(opponent, Speaker(enabled=not args.no_voice), config,
                   chess.WHITE if args.color == "white" else chess.BLACK)
+    if config.get("island"):
+        coach.island = start_island(args, config)
     if not args.no_mic:
         coach.listener = start_listener(args, events)
     threading.Thread(target=read_keyboard, args=(events,), daemon=True).start()
 
     side = "white" if coach.user_color == chess.WHITE else "black"
     how = "Say or type" if coach.listener else "Type"
-    out(f"You're {side} vs Stockfish (Elo {opponent.elo}, {opponent.think:g} s/move). "
+    where = " Replies go to your Dynamic Island." if coach.island else ""
+    out(f"You're {side} vs Stockfish (Elo {opponent.elo}, {opponent.think:g} s/move).{where} "
         f"{how} your moves; type 'help' for commands.")
     try:
         coach.new_game(announce=False)
@@ -1115,6 +1364,8 @@ def main() -> None:
     finally:
         if coach.listener:
             coach.listener.close()
+        if coach.island:
+            coach.island.close()
         opponent.close()
 
 
